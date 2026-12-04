@@ -121,6 +121,23 @@ module.exports = {
     pushServerUrl: 'https://fcm.googleapis.com/fcm',
     authorizationKey: 'You_have_to_put_something_here'
   },
+  // Price alerts run by default. Set workerEnabled to false for API-only operation.
+  priceAlertsOpts: {
+    enabled: true,
+    workerEnabled: true,
+    pollIntervalMs: 60000,
+    maxSourceAgeMs: 300000,
+    coinGeckoBatchSize: 100, // maximum 515
+    brazeTimeoutMs: 10000,
+    brazeConcurrency: 4, // simultaneous push requests per worker
+    maxReservationsPerMarket: 48, // successful reservations per market/currency turn
+    maxOutstandingDeliveries: 48, // queued and in-flight recipients across all markets
+    maxEnabledRules: 20,
+    // thresholds: [5, 10, 15, 20], // Optional override. Defaults also include 0.1 during internal testing.
+    campaignId: '',
+    appleMessageVariationId: '',
+    androidMessageVariationId: ''
+  },
   fiatRateServiceOpts: {
     defaultProvider: 'BitPay',
     fetchInterval: 5 // in minutes
@@ -195,7 +212,7 @@ module.exports = {
     },
   },
   suspendedChains: [],
-  staticRoot: '/tmp/static'
+  staticRoot: '/tmp/static',
   // banxa : {
   //   sandbox: {
   //     api: 'https://bitpay.banxa-sandbox.com/api',
@@ -414,6 +431,10 @@ module.exports = {
   // moralis: {
   //   apiKey: 'moralis_api_key_here',
   //   whitelist: []
+  // },
+  // braze: {
+  //   bwsTrackEventApiKey: 'braze_bws_track_event_api_key_here',
+  //   bwsTrackEventApi: 'https://rest.iad-05.braze.com'
   // },
   // To use email notifications uncomment this:
   // emailOpts: {

@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import _ from 'lodash';
 import { logger } from './lib/logger';
+import { PRICE_ALERT_DEFAULTS } from './lib/pricealerts/config';
 
 const Config = (): any => {
   const defaultConfig = {
@@ -161,6 +162,7 @@ const Config = (): any => {
       authorizationKey: 'You_have_to_put_something_here',
       authorizationKeyBraze: 'You_have_to_put_something_here'
     },
+    priceAlertsOpts: { ...PRICE_ALERT_DEFAULTS },
     fiatRateServiceOpts: {
       defaultProvider: 'BitPay',
       fetchInterval: 5 // in minutes
@@ -487,6 +489,10 @@ const Config = (): any => {
     //   apiKey: 'moralis_api_key_here',
     //   whitelist: []
     // },
+    // braze: {
+    //   bwsTrackEventApiKey: 'braze_bws_track_event_api_key_here',
+    //   bwsTrackEventApi: 'https://rest.iad-05.braze.com'
+    // },
   };
 
   // Override default values with bws.config.js' values, if present
@@ -527,7 +533,9 @@ const Config = (): any => {
       logger.info('No config file found. Using default configuration values');
     }
 
-    bwsConfig = _.merge(defaultConfig, bwsConfig);
+    // A threshold override replaces the whole list. Lodash normally merges arrays by index.
+    bwsConfig = _.mergeWith(defaultConfig, bwsConfig, (_current, value, key, target) =>
+      target === defaultConfig.priceAlertsOpts && key === 'thresholds' ? value : undefined);
   } catch (err) {
     throw new Error('Error loading config file:\n' + err.stack);
   }
