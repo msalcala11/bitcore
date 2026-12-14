@@ -11,6 +11,7 @@ import { CoinGeckoService, canonicalCoinGeckoAsset } from '../../src/externalser
 import { Defaults } from '../../src/lib/common/defaults';
 import { Utils } from '../../src/lib/common/utils';
 import logger from '../../src/lib/logger';
+import { PriceAlertAnalytics } from '../../src/lib/pricealerts/analytics';
 import { PriceAlertDelivery, priceAlertMessage } from '../../src/lib/pricealerts/delivery';
 import { priceAlertOptions, validatePriceAlertBrazeSettings } from '../../src/lib/pricealerts/config';
 import { PriceAlertService } from '../../src/lib/pricealerts/service';
@@ -36,7 +37,8 @@ const options = () => priceAlertOptions({ enabled: true, workerEnabled: true });
 const braze = validatePriceAlertBrazeSettings({ pushServerUrlBraze: 'https://braze.invalid', authorizationKeyBraze: 'test' });
 const asset = { assetKey: 'native:btc', coin: 'btc', providerId: 'bitcoin', name: 'Bitcoin', symbol: 'BTC' };
 const registerBody = { externalUserId: 'braze-profile', priceAlertsEnabled: true, pushEnabled: true };
-const now = 1800000000000;
+// Keep the MongoDB TTL index from collecting test reservations as historical.
+const now = Math.floor(Date.now() / 1000) * 1000;
 const market = (change = 10.2) => ({ bitcoin: { usd: 100, usd_24h_change: change, last_updated_at: Date.now() / 1000 } });
 const originalTimers = { setTimeout: global.setTimeout, clearTimeout: global.clearTimeout };
 
@@ -131,7 +133,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     if (body !== undefined) req = req.set('Content-Type', 'application/json').send(body);
     return req;
   };
-  const register = (id = owner(), fields = {}) => db.saveRegistration(id, { ...registerBody, ...fields });
+  const register = (id = owner(), fields = {}) => db.saveRegistration(id, { ...registerBody, externalUserId: 'profile-' + id, ...fields });
   const rule = async (id = owner(), code = 'USD', threshold = 5, chosenAsset = asset) => {
     await db.saveRule(id, chosenAsset, threshold, code);
     return db.getRule(id, chosenAsset.assetKey);
@@ -351,6 +353,40 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     await call(api(), 'delete', '/v1/pricealerts/?chain=pol&tokenAddress=0x' + 'AB'.repeat(20) + '&coin=WRONG').expect(200);
     expect(resolve.called).to.equal(false);
     expect((await db.getRule(owner(), token.assetKey)).enabled).to.equal(false);
+  });
+  it('edits and disables one EVM rule with either spelling of the prefix', async () => {
+    const app = api();
+    const address = 'ab'.repeat(20);
+    const path = '/v1/pricealerts/?chain=eth&tokenAddress=';
+    await register();
+    for (const [first, second] of [[address, '0x' + address], ['0x' + address, address]]) {
+      await call(app, 'put', path + first, { thresholdPct: 10, code: 'USD' }).expect(200);
+      const edit = await call(app, 'put', path + second, { thresholdPct: 5, code: 'USD' }).expect(200);
+      expect(edit.body).to.include({ tokenAddress: '0x' + address, assetKey: 'token:eth:0x' + address });
+      expect(await db.listRules(owner())).to.have.length(1);
+      await call(app, 'delete', path + second).expect(200, { disabled: true });
+      expect(await db.listRules(owner())).to.be.empty;
+      await worker().poll();
+      expect(sent).to.be.empty;
+    }
+    expect(resolve.callCount).to.equal(1);
+  });
+  it('keeps cooldowns on prefixless legacy rows and disables both stored spellings', async () => {
+    const address = 'ab'.repeat(20);
+    const token = { chain: 'eth', tokenAddress: address };
+    const legacy = { ...token, name: 'Token', symbol: 'ABC', providerId: 'bitcoin', assetKey: 'token:eth:' + address };
+    const key = 'token:eth:0x' + address;
+    await register();
+    await db.saveRule(owner(), legacy, 5, 'USD');
+    await worker().poll();
+    expect(sent[0].rule.assetKey).to.equal(key);
+    await service.save(owner(), { ...token, tokenAddress: '0x' + address }, { thresholdPct: 10, code: 'EUR' });
+    expect(await db.listRules(owner())).to.have.length(1);
+    expect(await db.getRule(owner(), key)).to.include({ assetKey: key, thresholdPct: 10, nextEligibleAt: now + PRICE_ALERT_COOLDOWN_MS });
+    expect(resolve.called).to.equal(false);
+    await db.saveRule(owner(), { ...legacy, assetKey: key, tokenAddress: '0x' + address }, 5, 'USD');
+    await service.disable(owner(), token);
+    expect(await db.listRules(owner())).to.be.empty;
   });
   it('caps newly enabled rules but permits editing and idempotent saving', async () => {
     await register();
@@ -575,15 +611,58 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     expect(markets.called).to.equal(false); expect(prices.called).to.equal(false); expect(sent.length).to.equal(0);
   });
 
-  it('keeps independently owned rules and cooldowns separate at the same Braze destination', async () => {
-    await register(); await register(owner(secondKey));
+  it('preserves independent ownership while sending just once to a shared Braze destination', async () => {
+    await register(owner(), registerBody); await register(owner(secondKey), registerBody);
     await rule(); await rule(owner(secondKey));
-    await worker().poll();
-    expect(sent.length).to.equal(2);
-    expect(sent[0].externalUserId).to.equal(sent[1].externalUserId);
+    await Promise.all([worker().poll(), worker().poll()]);
+    expect(sent.map(item => item.externalUserId)).to.deep.equal(['braze-profile']);
+    expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(now + PRICE_ALERT_COOLDOWN_MS);
     await service.register(owner(), { externalUserId: 'new-profile', priceAlertsEnabled: false });
     expect((await db.getRegistration(owner(secondKey))).externalUserId).to.equal('braze-profile');
     expect((await db.getRule(owner(secondKey), asset.assetKey)).nextEligibleAt).to.equal(now + PRICE_ALERT_COOLDOWN_MS);
+  });
+
+  it('atomically claims a destination across workers and reuses expired rows before TTL cleanup', async () => {
+    const claim = () => storage.priceAlerts.reserveDestination('profile', asset.assetKey, Date.now());
+    const race = async () => (await Promise.all(Array.from({ length: 8 }, claim))).filter(Boolean);
+    expect(await race()).to.have.length(1);
+    expect(await db.reserveDestination('other', asset.assetKey, now)).to.equal(true);
+    expect(await db.reserveDestination('profile', 'native:eth', now)).to.equal(true);
+    clock.tick(PRICE_ALERT_COOLDOWN_MS - 1);
+    expect(await claim()).to.equal(false);
+    clock.tick(1);
+    expect(await race()).to.have.length(1);
+    const collection = storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES);
+    expect(await collection.countDocuments({})).to.equal(3);
+    expect((await collection.indexes()).some(i => i.key.expiresAt === 1 && i.expireAfterSeconds === 0)).to.equal(true);
+  });
+
+  it('fails closed on uncertain destination writes and still sends earlier winners', async () => {
+    for (const id of ['a', 'b', 'c']) { await register(id); await rule(id); }
+    const reserve = sinon.stub(db, 'reserveDestination');
+    reserve.onFirstCall().resolves(true);
+    reserve.onSecondCall().rejects(new Error('ambiguous result'));
+    expect(await worker().poll()).to.equal('error');
+    expect(reserve.callCount).to.equal(2);
+    expect(sent).to.have.length(1);
+    const collection = { updateOne: sinon.stub().resolves({ result: { ok: 1 } }) };
+    const uncertain = new PriceAlertStorage({ collection: () => collection } as any);
+    const failure = await uncertain.reserveDestination('a', 'native:btc', now).catch(err => err);
+    expect(failure).to.be.instanceOf(Error);
+  });
+
+  it('suppresses a new identity across polls, currencies and directions until the destination expires', async () => {
+    await register('a', registerBody); await rule('a');
+    await worker().poll();
+    clock.tick(60_000);
+    await register('b', registerBody); await rule('b', 'EUR', 15);
+    prices.callsFake(async () => ({ bitcoin: { eur: 90, eur_24h_change: -16, last_updated_at: Date.now() / 1000 } }));
+    await worker().poll();
+    expect(sent).to.have.length(1);
+    clock.tick(PRICE_ALERT_COOLDOWN_MS - 60_000);
+    await register('c', registerBody); await rule('c', 'EUR', 10);
+    await worker().poll();
+    expect(sent.map(item => item.rule.alertSetId)).to.deep.equal(['a', 'c']);
   });
 
   it('uses the destination read in the current pass and honors a pause already present at that read', async () => {
@@ -598,6 +677,92 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(undefined);
     read.restore(); await db.saveRegistration(owner(), { priceAlertsEnabled: true });
     await w.poll(); expect(sent[0].externalUserId).to.equal('refreshed');
+  });
+
+  it('reports one accepted trigger and suppressed rules without repeating them every poll', async () => {
+    const opts = priceAlertOptions({ mixpanelToken: 'test-project', mixpanelRegion: 'EU' });
+    const analytics = new PriceAlertAnalytics(opts);
+    const track = sinon.stub().callsFake((_opts, done) => done(null, { statusCode: 200 }, 1));
+    analytics.request = track as unknown as typeof analytics.request;
+    const sender = new PriceAlertDelivery(opts, braze);
+    const push = sinon.stub().callsFake((_opts, done) => done(null, { statusCode: 201 }, { message: 'success' }));
+    sender.request = push as unknown as typeof sender.request;
+    const makeWorker = () => new PriceAlertWorker(storage.priceAlerts, provider, sender, opts, analytics);
+    for (const id of ['a', 'b']) { await register(id, registerBody); await rule(id); }
+    await register('paused', { priceAlertsEnabled: false }); await rule('paused');
+    await register('off', { pushEnabled: false }); await rule('off');
+    await register('below'); await rule('below', 'USD', 20);
+    prices.callsFake(async () => market(-10.2));
+    await Promise.all([makeWorker().poll(), makeWorker().poll()]);
+    clock.tick(60_000);
+    await makeWorker().poll();
+    expect(push.callCount).to.equal(1);
+    expect(push.firstCall.args[0].body.external_user_ids).to.deep.equal(['braze-profile']);
+    const messages = push.firstCall.args[0].body.messages;
+    const link = new URL(messages.android_push.custom_uri);
+    expect(Object.fromEntries(link.searchParams)).to.deep.equal({
+      currencyAbbreviation: 'btc', notification_type: 'price_alert', code: 'USD',
+      thresholdPct: '5', direction: 'down', sentAt: String(now)
+    });
+    expect(messages.apple_push.extra.sentAt).to.equal(now);
+    const events = track.getCalls().flatMap(call => call.args[0].body);
+    expect(track.firstCall.args[0]).to.include({ method: 'POST', url: 'https://api-eu.mixpanel.com/track?ip=0' });
+    expect(events).to.have.length(4);
+    for (const event of events) {
+      expect(event.event).to.equal('Price Alert Triggered');
+      expect(event.properties).to.include({ token: 'test-project', coin: 'btc', threshold_pct: 5,
+        direction: 'down', pct_change: -10.2, time: now / 1000 });
+    }
+    expect(new Set(events.map(event => event.properties.$insert_id)).size).to.equal(4);
+    expect(events.filter(event => !event.properties.suppressed).map(event => event.properties.distinct_id))
+      .to.deep.equal(['braze-profile']);
+    expect(events.filter(event => event.properties.suppressed).map(event => event.properties.suppression_reason).sort())
+      .to.deep.equal(['price_alerts_off', 'push_off', 'rate_limit']);
+    await register('paused');
+    await makeWorker().poll();
+    expect(push.callCount).to.equal(2);
+    expect(track.lastCall.args[0].body[0].properties).to.include({ suppressed: false, distinct_id: 'profile-paused' });
+  });
+
+  it('tracks each accepted recipient but never treats rejected or unknown Braze responses as sends', async () => {
+    const opts = priceAlertOptions({ mixpanelToken: 'test-project' });
+    const analytics = new PriceAlertAnalytics(opts);
+    const track = sinon.stub().throws(new Error('analytics unavailable'));
+    analytics.request = track as unknown as typeof analytics.request;
+    const warn = sinon.stub(logger, 'warn');
+    const sender = new PriceAlertDelivery(opts, braze);
+    const push = sinon.stub();
+    push.onFirstCall().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
+    push.onSecondCall().callsArgWith(1, null, { statusCode: 400 }, { message: 'rejected' });
+    push.onThirdCall().callsArgWith(1, new Error('timeout'));
+    sender.request = push as unknown as typeof sender.request;
+    const w = new PriceAlertWorker(db, provider, sender, opts, analytics);
+    for (const id of ['a', 'b']) { await register(id); await rule(id); }
+    expect(await w.poll()).to.equal('complete');
+    for (const id of ['c', 'd']) {
+      await register(id); await rule(id);
+      expect(await w.poll()).to.equal('complete');
+    }
+    expect(push.callCount).to.equal(3);
+    expect(track.callCount).to.equal(1);
+    const events = track.firstCall.args[0].body;
+    expect(events.map(e => e.properties.distinct_id).sort()).to.deep.equal(['profile-a', 'profile-b']);
+    expect(events[0].properties).to.include({ suppressed: false, direction: 'up', pct_change: 10.2 });
+    expect(warn.callCount).to.equal(1);
+    expect(JSON.stringify(warn.firstCall.args)).not.to.match(/test-project|profile-/);
+  });
+
+  it('logs only non-identifying event properties when Mixpanel is unconfigured', async () => {
+    const analytics = new PriceAlertAnalytics(options());
+    const http = sinon.stub();
+    analytics.request = http as unknown as typeof analytics.request;
+    const token = { ...asset, symbol: 'USDC', coin: undefined };
+    analytics.track({ rule: await rule(owner(), 'USD', 5, token), observation: observation(), externalUserId: 'private-profile' }, now);
+    analytics.flush();
+    expect(http.called).to.equal(false);
+    const log = (logger.info as sinon.SinonStub).lastCall.args;
+    expect(log[1]).to.equal('Price Alert Triggered');
+    expect(log[2]).to.deep.equal({ coin: 'usdc', threshold_pct: 5, direction: 'up', pct_change: 10.2, suppressed: false });
   });
 
   it('rejects stale/invalid parts while reserving healthy observations from a partial response', async () => {
@@ -897,6 +1062,12 @@ describe('Price alert primary reads and configuration', () => {
       expect(() => priceAlertOptions(options as any)).to.throw();
     }
     expect(priceAlertOptions({ coinGeckoBatchSize: 515 }).coinGeckoBatchSize).to.equal(515);
+  });
+  it('validates the analytics configuration without disclosing the project token', () => {
+    expect(priceAlertOptions()).to.include({ mixpanelToken: '', mixpanelRegion: 'US' });
+    expect(() => priceAlertOptions({ mixpanelToken: 'test token' })).to.throw('Invalid priceAlertsOpts.mixpanelToken');
+    expect(() => priceAlertOptions({ mixpanelRegion: 'other' })).to.throw('mixpanelRegion');
+    expect(priceAlertOptions({ mixpanelRegion: 'IN' }).mixpanelRegion).to.equal('IN');
   });
   it('enforces the Node timer range only on options used as timer delays', () => {
     const max = 2_147_483_647;

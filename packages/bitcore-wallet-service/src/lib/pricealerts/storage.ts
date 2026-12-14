@@ -1,14 +1,29 @@
 import { createHash } from 'crypto';
-import { priceAlertSetForOwner } from '../model/pricealert';
+import { priceAlertSetForOwner, priceAlertToken } from '../model/pricealert';
 import type { PriceAlertObservation, PriceAlertRegistration, PriceAlertRule, ResolvedPriceAlertAsset } from '../model/pricealert';
-import type { Db } from 'mongodb';
+import type { Db, UpdateWriteOpResult } from 'mongodb';
 
 export const PRICE_ALERT_COLLECTIONS = {
   PRICE_ALERT_REGISTRATIONS: 'price_alert_registrations',
-  PRICE_ALERT_RULES: 'price_alert_rules'
+  PRICE_ALERT_RULES: 'price_alert_rules',
+  PRICE_ALERT_DELIVERIES: 'price_alert_deliveries'
 };
 
 export const PRICE_ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+
+// Older rules could store an EVM address without 0x. Preserve their original
+// MongoDB IDs and cooldowns while returning a consistent selector to callers.
+function canonicalRule(rule: PriceAlertRule): PriceAlertRule {
+  if (!rule?.tokenAddress) return rule;
+  return { ...rule, ...priceAlertToken(rule.chain, rule.tokenAddress) };
+}
+
+function checkAcknowledgement(result: UpdateWriteOpResult) {
+  if (result?.result?.ok !== 1 || result.result['writeConcernError'] ||
+      typeof result.matchedCount !== 'number' || typeof result.modifiedCount !== 'number') {
+    throw new Error('Price alert reservation was not positively acknowledged');
+  }
+}
 
 export class PriceAlertStorage {
   constructor(private db: Db) {}
@@ -25,12 +40,20 @@ export class PriceAlertStorage {
     const rules = db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES);
     await Promise.all([
       rules.createIndex({ alertSetId: 1, enabled: 1 }),
-      rules.createIndex({ enabled: 1, providerId: 1, code: 1, _id: 1, thresholdPct: 1, nextEligibleAt: 1 })
+      rules.createIndex({ enabled: 1, providerId: 1, code: 1, _id: 1, thresholdPct: 1, nextEligibleAt: 1 }),
+      db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES).createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
     ]);
   }
 
-  private ruleId(alertSetId: string, assetKey: string): string {
-    return createHash('sha256').update(JSON.stringify([alertSetId, assetKey])).digest('hex');
+  private key(id: string, assetKey: string): string {
+    return createHash('sha256').update(JSON.stringify([id, assetKey])).digest('hex');
+  }
+
+  private ruleIds(alertSetId: string, assetKey: string) {
+    const ids = [this.key(alertSetId, assetKey)];
+    const legacy = assetKey.replace(/^(token:[^:]+:)0x([0-9a-f]{40})$/, '$1$2');
+    if (legacy !== assetKey) ids.push(this.key(alertSetId, legacy));
+    return ids;
   }
 
   // MongoDB 3.6 does not retry concurrent-upsert duplicate keys. The changed-only
@@ -55,30 +78,35 @@ export class PriceAlertStorage {
     await this.upsertChanged(this.registrations, ownerId, fields, { alertSetId: priceAlertSetForOwner(ownerId) });
   }
 
-  listRules(ownerId: string): Promise<PriceAlertRule[]> {
-    return this.rules.find({ alertSetId: priceAlertSetForOwner(ownerId), enabled: true }, { readPreference: 'primary' })
+  async listRules(ownerId: string): Promise<PriceAlertRule[]> {
+    const rules = await this.rules.find({ alertSetId: priceAlertSetForOwner(ownerId), enabled: true }, { readPreference: 'primary' })
       .sort({ _id: 1 }).toArray();
+    return rules.map(canonicalRule);
   }
 
-  getRule(ownerId: string, assetKey: string): Promise<PriceAlertRule> {
+  async getRule(ownerId: string, assetKey: string): Promise<PriceAlertRule> {
     const alertSetId = priceAlertSetForOwner(ownerId);
-    return this.rules.findOne({ _id: this.ruleId(alertSetId, assetKey), alertSetId }, { readPreference: 'primary' });
+    const rule = await this.rules.findOne({ _id: { $in: this.ruleIds(alertSetId, assetKey) }, alertSetId },
+      { readPreference: 'primary', sort: { enabled: -1, updatedAt: -1 } });
+    return canonicalRule(rule);
   }
 
   countEnabledRules(ownerId: string): Promise<number> {
     return this.rules.countDocuments({ alertSetId: priceAlertSetForOwner(ownerId), enabled: true }, { readPreference: 'primary' });
   }
 
-  async saveRule(ownerId: string, asset: ResolvedPriceAlertAsset, thresholdPct: number, code: string) {
+  async saveRule(ownerId: string, asset: ResolvedPriceAlertAsset, thresholdPct: number, code: string, existingId?: string) {
     const alertSetId = priceAlertSetForOwner(ownerId);
+    const ids = this.ruleIds(alertSetId, asset.assetKey);
+    const id = ids.includes(existingId) ? existingId : ids[0];
     // Never replace a document: the cooldown is independent of configuration.
-    await this.upsertChanged(this.rules, this.ruleId(alertSetId, asset.assetKey),
+    await this.upsertChanged(this.rules, id,
       { ...asset, thresholdPct, code, enabled: true }, { alertSetId });
   }
 
   async disableRule(ownerId: string, assetKey: string) {
     const alertSetId = priceAlertSetForOwner(ownerId);
-    await this.rules.updateOne({ _id: this.ruleId(alertSetId, assetKey), alertSetId, enabled: true },
+    await this.rules.updateMany({ _id: { $in: this.ruleIds(alertSetId, assetKey) }, alertSetId, enabled: true },
       { $set: { enabled: false, updatedAt: Date.now() } });
   }
 
@@ -91,14 +119,15 @@ export class PriceAlertStorage {
     ], { readPreference: 'primary' }).toArray();
   }
 
-  candidates(observation: PriceAlertObservation, now: number, after: string | undefined, through: string | undefined, limit: number): Promise<PriceAlertRule[]> {
+  async candidates(observation: PriceAlertObservation, now: number, after: string | undefined, through: string | undefined, limit: number): Promise<PriceAlertRule[]> {
     const filter: any = {
       enabled: true, providerId: observation.providerId, code: observation.code,
       thresholdPct: { $lte: Math.abs(observation.change24hPct) },
       $or: [{ nextEligibleAt: { $exists: false } }, { nextEligibleAt: { $lte: now } }]
     };
     if (after || through) filter._id = { ...(after ? { $gt: after } : {}), ...(through ? { $lte: through } : {}) };
-    return this.rules.find(filter, { readPreference: 'primary' }).sort({ _id: 1 }).limit(limit).toArray();
+    const rules = await this.rules.find(filter, { readPreference: 'primary' }).sort({ _id: 1 }).limit(limit).toArray();
+    return rules.map(canonicalRule);
   }
 
   registrationsForRules(rules: PriceAlertRule[]): Promise<PriceAlertRegistration[]> {
@@ -115,12 +144,39 @@ export class PriceAlertStorage {
     }, { $set: { nextEligibleAt: now + PRICE_ALERT_COOLDOWN_MS, lastReservedAt: now, lastObservation: observation } });
     // No write-concern override. w:0, write concern errors, and ambiguous results
     // must fail closed. The caller stops reservations for the rest of this poll.
-    if (result?.result?.ok !== 1 || result.result['writeConcernError'] ||
-        typeof result.matchedCount !== 'number' || typeof result.modifiedCount !== 'number') {
-      throw new Error('Price alert reservation was not positively acknowledged');
-    }
+    checkAcknowledgement(result);
     if (result.matchedCount === 0 && result.modifiedCount === 0) return false;
     if (result.matchedCount !== 1 || result.modifiedCount !== 1) throw new Error('Uncertain price alert reservation');
     return true;
+  }
+
+  // Only the winner of the rule reservation may claim a send. An unexpired
+  // destination collides on _id, even across workers, fiat codes and thresholds.
+  async reserveDestination(externalUserId: string, assetKey: string, now: number): Promise<boolean> {
+    const deliveries = this.db.collection<{ _id: string; expiresAt: Date }>(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES);
+    try {
+      const result = await deliveries.updateOne({
+        _id: this.key(externalUserId, assetKey), expiresAt: { $lte: new Date(now) }
+      }, { $set: { expiresAt: new Date(now + PRICE_ALERT_COOLDOWN_MS) } }, { upsert: true });
+      checkAcknowledgement(result);
+      if (result.upsertedCount === 1 && result.matchedCount === 0 && result.modifiedCount === 0) return true;
+      if (result.upsertedCount === 0 && result.matchedCount === 1 && result.modifiedCount === 1) return true;
+      throw new Error('Uncertain price alert destination reservation');
+    } catch (err) {
+      if (err.code === 11000) return false;
+      throw err;
+    }
+  }
+
+  // A paused rule may qualify every minute. Count it once per day across
+  // workers without consuming its delivery cooldown when push is re-enabled.
+  async markSuppressed(rule: PriceAlertRule, now: number): Promise<boolean> {
+    const cutoff = now - PRICE_ALERT_COOLDOWN_MS;
+    if (rule.lastSuppressedAt > cutoff) return false;
+    const result = await this.rules.updateOne({
+      _id: rule._id, enabled: true, code: rule.code, thresholdPct: rule.thresholdPct,
+      $or: [{ lastSuppressedAt: { $exists: false } }, { lastSuppressedAt: { $lte: cutoff } }]
+    }, { $set: { lastSuppressedAt: now } });
+    return result.modifiedCount === 1;
   }
 }

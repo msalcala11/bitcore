@@ -3,7 +3,7 @@ import logger from '../logger';
 import type { PriceAlertBrazeTarget, PriceAlertOptions } from './config';
 import type { PriceAlertObservation, PriceAlertRule } from '../model/pricealert';
 
-export interface ReservedPriceAlert {
+export interface PriceAlertTrigger {
   rule: PriceAlertRule;
   observation: PriceAlertObservation;
   externalUserId: string;
@@ -23,7 +23,11 @@ export function priceAlertMessage(rule: PriceAlertRule, observation: PriceAlertO
     code: rule.code, price: observation.price, observedAt: observation.observedAt,
     sentAt, observationId: observation.id
   };
-  const query = new URLSearchParams({ ...routing, notification_type: 'price_alert', code: rule.code });
+  // The app's link handler receives the URI independently of Braze's extra object.
+  const query = new URLSearchParams({
+    ...routing, notification_type: extra.notification_type, code: rule.code,
+    thresholdPct: String(extra.thresholdPct), direction: extra.direction, sentAt: String(extra.sentAt)
+  });
   const custom_uri = `bitpay://exchange-rate?${query.toString()}`;
   return {
     apple_push: { alert: { title, body }, extra, custom_uri },
@@ -36,35 +40,30 @@ export class PriceAlertDelivery {
 
   constructor(private options: PriceAlertOptions, private braze: PriceAlertBrazeTarget) {}
 
-  async send(reservations: ReservedPriceAlert[]) {
-    const groups = new Map<string, ReservedPriceAlert[]>();
+  async send(reservations: PriceAlertTrigger[], onAccepted?: (batch: PriceAlertTrigger[], sentAt: number) => void) {
+    const groups = new Map<string, PriceAlertTrigger[]>();
     for (const item of reservations) {
       const key = JSON.stringify(priceAlertMessage(item.rule, item.observation, 0));
       const group = groups.get(key) || [];
       group.push(item);
       groups.set(key, group);
     }
-    const batches: ReservedPriceAlert[][] = [];
+    const batches: PriceAlertTrigger[][] = [];
     for (const group of groups.values()) {
-      let batch: ReservedPriceAlert[] = [];
-      for (const item of group) {
-        // Keep independent reservations for one destination in separate requests.
-        if (batch.length === 50 || batch.some(other => other.externalUserId === item.externalUserId)) {
-          batches.push(batch);
-          batch = [];
-        }
-        batch.push(item);
-      }
-      if (batch.length) batches.push(batch);
+      for (let i = 0; i < group.length; i += 50) batches.push(group.slice(i, i + 50));
     }
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(this.options.brazeConcurrency, batches.length) }, async () => {
-      while (next < batches.length) await this.sendBatch(batches[next++]);
+      while (next < batches.length) {
+        const batch = batches[next++];
+        const sentAt = Date.now();
+        if (await this.sendBatch(batch, sentAt)) onAccepted?.(batch, sentAt);
+      }
     }));
   }
 
-  private sendBatch(batch: ReservedPriceAlert[]): Promise<void> {
-    const messages: any = priceAlertMessage(batch[0].rule, batch[0].observation, Date.now());
+  private sendBatch(batch: PriceAlertTrigger[], sentAt: number): Promise<boolean> {
+    const messages: any = priceAlertMessage(batch[0].rule, batch[0].observation, sentAt);
     if (this.options.appleMessageVariationId) messages.apple_push.message_variation_id = this.options.appleMessageVariationId;
     if (this.options.androidMessageVariationId) messages.android_push.message_variation_id = this.options.androidMessageVariationId;
     const body = {
@@ -75,14 +74,14 @@ export class PriceAlertDelivery {
       const done = (err, response?, responseBody?) => {
         const data = responseBody ?? response?.body;
         const status = response?.statusCode;
-        const accepted = status >= 200 && status < 300 && data?.message === 'success';
+        const accepted = !err && status >= 200 && status < 300 && data?.message === 'success';
         logger.info('Price alert Braze outcome: %o', {
           outcome: err ? 'unknown' : accepted ? 'accepted' : 'rejected',
           status, recipients: batch.length, dispatchId: data?.dispatch_id,
           errorCount: Array.isArray(data?.errors) ? data.errors.length : 0,
           error: err?.code, message: data?.message
         });
-        resolve();
+        resolve(accepted);
       };
       try {
         this.request({

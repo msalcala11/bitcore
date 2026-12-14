@@ -45,15 +45,19 @@ globally. Restrict origin access and have ingress set authoritative forwarding h
 ## Rules, cooldown and delivery
 
 - **Asset.** Use `coin=btc` for a native asset or `chain=eth&tokenAddress=<contract>` for a token.
-  The chain and address identify a token (lowercase EVM, case-sensitive Solana). CoinGecko supplies
+  The chain and address identify a token. EVM addresses with or without `0x` resolve to the same lowercase,
+  prefixed address. DELETE also disables older records stored without the prefix. Solana stays case-sensitive. CoinGecko supplies
   the name, symbol and market ID at creation. Edits, repeat saves and re-enabling reuse the stored
   metadata without calling CoinGecko. Concurrent saves can exceed the default cap of 50 enabled rules per set.
 - **Threshold.** Choose 5, 10, 15 or 20 and a supported fiat code. A fresh CoinGecko quote qualifies when
   `abs(change24hPct) >= thresholdPct` in that fiat, including for stablecoins. An already qualifying market
-  can trigger a new rule immediately and trigger again after cooldown. [Supported fiat codes](src/lib/common/defaults.ts#L465)
-- **Cooldown.** Each acknowledged MongoDB reservation starts a **24-hour cooldown per set and asset** for
-  both directions. Edits, pauses, re-enabling, and fiat or destination changes preserve it. Each reservation
-  allows at most one send attempt. A rejection, timeout or crash before sending consumes the cooldown.
+  can trigger a new rule immediately and trigger again after cooldown. [Supported fiat codes](src/lib/common/defaults.ts#L471)
+- **Cooldown.** MongoDB first reserves a rule for 24 hours. Edits, pauses, re-enabling, and fiat or
+  destination changes preserve this cooldown. The worker then claims one send per **Braze external user ID
+  and asset in a rolling 24-hour window**, across all app keys and workers. The first qualifying rule
+  wins even when thresholds, fiat codes or directions differ. Other qualifying rules keep their own
+  cooldowns. A single Braze request can reach all eligible devices on the profile.
+  Both writes require acknowledgment. A rejection, timeout or crash before sending consumes the reservations.
   Delayed notifications can arrive less than 24 hours apart. A failover can permit a repeat if the configured
   write concern allows rollback. A preference or destination change after the worker's read can miss that send.
 
@@ -61,8 +65,29 @@ Apple and Android show the configured threshold in the notification text. Their 
 `notification_type=price_alert`, `assetKey`, `currencyAbbreviation`, token `chain` and `tokenAddress` when
 applicable, `name`, `symbol`, `thresholdPct`, signed `change24hPct`, `direction`, fiat `code`, `price`,
 `observedAt` and `sentAt` (Unix milliseconds), and `observationId`. A native `custom_uri` looks like
-`bitpay://exchange-rate?currencyAbbreviation=btc&notification_type=price_alert&code=USD`. Decode query
+`bitpay://exchange-rate?currencyAbbreviation=btc&notification_type=price_alert&code=USD&thresholdPct=5&direction=up&sentAt=1800000000000`. Decode query
 values and route tokens by chain and address. Current app routing covers default coins.
+
+### Analytics
+
+To send `Price Alert Triggered` to the app's Mixpanel project, set `priceAlertsOpts.mixpanelToken` to
+its project token and `mixpanelRegion` to `US` (default), `EU` or `IN`. The worker uses the same
+external user ID as the app's Mixpanel `distinct_id`. With an empty token, BWS logs the event
+locally without identifiers. Analytics requests are batched and best effort. Failed requests and
+queue overflow produce warnings and never cause a push retry.
+
+Each event includes `coin`, `threshold_pct`, `direction`, signed `pct_change` and `suppressed`.
+
+- A successful Braze batch produces one event with `suppressed=false` per recipient. This measures
+  Braze acceptance. Device delivery can still fail. Rejections and uncertain outcomes only appear in delivery logs.
+- The destination cooldown produces `suppressed=true` and `suppression_reason=rate_limit` for a blocked
+  rule. A qualifying rule with notifications disabled records `push_off` or `price_alerts_off` at most
+  once per rule per 24 hours. These preference checks leave the rule eligible immediately on resume.
+  Polls during an existing rule cooldown and worker races produce no additional events.
+
+For `Price Alert Opened`, read the resolved coin and the link's `thresholdPct`, `direction` and `sentAt`
+on tap. Convert the threshold to a number for `threshold_pct` and compute `minutes_since_sent` from the
+elapsed milliseconds divided by 60,000. Older links can omit the new fields.
 
 ### App integration and limitations
 
@@ -70,18 +95,18 @@ The app should refresh registration, restore missing enabled assets to its watch
 change. Disable the rule before removing a watched asset. Turning off just the alert keeps the asset.
 
 BWS uses the Braze destination in the signed request without verifying ownership of that profile.
-Multiple keys on one installation can generate duplicate-looking alerts on every device linked to a profile. Losing the key on reinstall leaves old
-rules active and beyond the replacement key's control. Turning off push can stop those notifications.
+Losing the key on reinstall leaves old rules active and beyond the replacement key's control.
+Pausing an alert set affects only that identity's rules.
 Signed requests remain valid indefinitely, so an old registration can restore earlier settings.
 
-App UI, BWC methods, token routing, delivery retries, destination verification, custom analytics, geographic
+App UI, BWC methods, token routing, delivery retries, destination verification, client analytics, geographic
 policy, CoinGecko Demo keys, account sync and orphan cleanup are deferred.
 
 ## Configuration and rollout
 
 `priceAlertsOpts.enabled` and `priceAlertsOpts.workerEnabled` both default to `true`. A deployment can
 omit the entire `priceAlertsOpts` block. Explicit values in deployment config take precedence at startup.
-[Configuration defaults](bws.example.config.js#L124-L136)
+[Configuration defaults](bws.example.config.js#L124-L139)
 
 - **Normal deployment.** With `coinGecko.api` (and an optional Pro `apiKey`) and valid Braze URL and send key
   configured, start BWS normally. The API serves the routes and the standard launchers start the polling worker.
@@ -101,10 +126,13 @@ whitespace. Set the campaign ID and both platform variation IDs together or leav
 These startup checks run without contacting Braze. Direct sends honor Braze subscriptions.
 Marketing audience filters apply only if enforced separately.
 
-MongoDB stores registrations in `price_alert_registrations` and rules in `price_alert_rules`. The worker
+MongoDB stores registrations in `price_alert_registrations` and rules in `price_alert_rules`.
+`price_alert_deliveries` stores a hash of the destination and asset plus an expiry time. The worker
+checks expiry atomically, so it can reuse a record before the TTL index removes it. Upgrade all workers
+together because old workers do not check this collection. The worker
 builds indexes for listing rules and scanning markets before polling. Transient connection and index errors, including
 DNS and write-concern timeouts, retry with backoff from one second to one minute. Permanent errors stop
-startup. [Index definitions](src/lib/pricealerts/storage.ts#L24-L30)
+startup. [Index definitions](src/lib/pricealerts/storage.ts#L39-L46)
 
 ### Polling behavior
 

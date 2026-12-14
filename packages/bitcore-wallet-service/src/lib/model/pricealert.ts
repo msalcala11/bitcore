@@ -5,6 +5,12 @@ export interface PriceAlertAsset {
   tokenAddress?: string;
 }
 
+// Call after chain and address validation. Solana mint addresses are case sensitive.
+export function priceAlertToken(chain: string, address: string) {
+  const tokenAddress = chain === 'sol' ? address : '0x' + address.replace(/^0x/i, '').toLowerCase();
+  return { assetKey: `token:${chain}:${tokenAddress}`, chain, tokenAddress };
+}
+
 export interface ResolvedPriceAlertAsset extends PriceAlertAsset {
   providerId: string;
   name: string;
@@ -31,6 +37,7 @@ export interface PriceAlertRule extends ResolvedPriceAlertAsset {
   updatedAt: number;
   nextEligibleAt?: number;
   lastReservedAt?: number;
+  lastSuppressedAt?: number;
   lastObservation?: PriceAlertObservation;
 }
 

@@ -6,6 +6,8 @@ export const PRICE_ALERT_DEFAULTS = {
   coinGeckoBatchSize: 100,
   brazeTimeoutMs: 10000,
   brazeConcurrency: 2,
+  mixpanelToken: '',
+  mixpanelRegion: 'US',
   maxEnabledRules: 50,
   campaignId: '',
   appleMessageVariationId: '',
@@ -65,6 +67,12 @@ export function priceAlertOptions(opts: Partial<PriceAlertOptions> = {}): PriceA
     }
   }
   if (result.coinGeckoBatchSize > 515) throw new Error('priceAlertsOpts.coinGeckoBatchSize must be <= 515');
+  if (typeof result.mixpanelToken !== 'string' || /\s/.test(result.mixpanelToken)) {
+    throw new Error('Invalid priceAlertsOpts.mixpanelToken');
+  }
+  if (!['US', 'EU', 'IN'].includes(result.mixpanelRegion)) {
+    throw new Error('priceAlertsOpts.mixpanelRegion must be US, EU or IN');
+  }
   for (const key of ['pollIntervalMs', 'brazeTimeoutMs'] as const) {
     if (result[key] > MAX_TIMER_MS) throw new Error(`priceAlertsOpts.${key} must be <= ${MAX_TIMER_MS}`);
   }

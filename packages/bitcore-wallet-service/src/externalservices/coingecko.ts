@@ -4,6 +4,7 @@ import config from '../config';
 import { Constants } from '../lib/common/constants';
 import { Defaults } from '../lib/common/defaults';
 import logger from '../lib/logger';
+import { priceAlertToken } from '../lib/model/pricealert';
 import { Storage } from '../lib/storage';
 import type { PriceAlertAsset, ResolvedPriceAlertAsset } from '../lib/model/pricealert';
 import type { Request } from 'express';
@@ -188,9 +189,7 @@ export function canonicalCoinGeckoAsset(query: Record<string, unknown>, ignoreTo
     if (!platformId) throw badRequest('tokenAddress requires valid chain');
     if (!isValidTokenAddressForPlatform(tokenAddress, platformId)) throw badRequest('Invalid tokenAddress');
     const normalizedChain = CHAIN_BY_COINGECKO_PLATFORM_ID[platformId];
-    const address = normalizedChain === 'sol' ? tokenAddress : tokenAddress.toLowerCase();
-    return { assetKey: `token:${normalizedChain}:${address}`, chain: normalizedChain, tokenAddress: address,
-      ...(sym ? { coin: sym } : {}) };
+    return { ...priceAlertToken(normalizedChain, tokenAddress), ...(sym ? { coin: sym } : {}) };
   }
   if (!sym || !Object.prototype.hasOwnProperty.call(DEFAULT_COINS, sym)) {
     throw badRequest('Unsupported coin. For token symbols, pass `chain` and `tokenAddress`.');
@@ -215,7 +214,8 @@ export class CoinGeckoService {
     return {
       'Content-Type': 'application/json',
       Accept: 'application/json',
-      'x-cg-pro-api-key': apiKey
+      'User-Agent': 'bitcore-wallet-service',
+      ...(apiKey ? { 'x-cg-pro-api-key': apiKey } : {})
     };
   }
 

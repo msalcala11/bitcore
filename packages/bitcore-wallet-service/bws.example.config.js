@@ -130,6 +130,9 @@ module.exports = {
     coinGeckoBatchSize: 100, // maximum 515
     brazeTimeoutMs: 10000,
     brazeConcurrency: 2,
+    // Use the app's Mixpanel project. Leave empty for local event logging only.
+    mixpanelToken: '',
+    mixpanelRegion: 'US', // US, EU or IN
     maxEnabledRules: 50,
     campaignId: '',
     appleMessageVariationId: '',

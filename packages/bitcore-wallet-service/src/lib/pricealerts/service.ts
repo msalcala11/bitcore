@@ -97,7 +97,7 @@ export class PriceAlertService {
       ...selector, providerId: current.providerId, name: current.name, symbol: current.symbol
     } : await this.provider.resolvePriceAlertAsset(query).catch(PriceAlertAssetError.rethrow);
     if (storedAsset.tokenAddress) delete storedAsset.coin;
-    await this.storage.saveRule(ownerId, storedAsset, body.thresholdPct as number, code);
+    await this.storage.saveRule(ownerId, storedAsset, body.thresholdPct as number, code, current?._id);
     return publicRule(await this.storage.getRule(ownerId, selector.assetKey));
   }
 

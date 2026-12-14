@@ -5,6 +5,7 @@ import sinon from 'sinon';
 import config from '../../src/config';
 import { CoinGeckoService, canonicalCoinGeckoAsset } from '../../src/externalservices/coingecko';
 import logger from '../../src/lib/logger';
+import { PriceAlertAnalytics } from '../../src/lib/pricealerts/analytics';
 import { priceAlertOptions, validatePriceAlertBrazeSettings } from '../../src/lib/pricealerts/config';
 import { PriceAlertDelivery, priceAlertMessage } from '../../src/lib/pricealerts/delivery';
 import { PriceAlertService } from '../../src/lib/pricealerts/service';
@@ -39,6 +40,7 @@ describe('Price alert asset resolution and current prices', () => {
     const polygon = canonicalCoinGeckoAsset({ chain: 'pol', tokenAddress: address.toUpperCase().replace('0X', '0x') });
     expect(polygon).to.deep.equal({ assetKey: `token:matic:${address}`, chain: 'matic', tokenAddress: address });
     expect(canonicalCoinGeckoAsset({ chain: 'matic', tokenAddress: address })).to.deep.equal(polygon);
+    expect(canonicalCoinGeckoAsset({ chain: 'pol', tokenAddress: address.slice(2) })).to.deep.equal(polygon);
     expect(canonicalCoinGeckoAsset(token).assetKey).not.to.equal(polygon.assetKey);
     expect(canonicalCoinGeckoAsset({ chain: 'sol', tokenAddress: sol }).tokenAddress).to.equal(sol);
     for (const query of [{}, { coin: 'unknown' }, { coin: 'btc', chain: 'eth' }, { tokenAddress: address },
@@ -48,10 +50,10 @@ describe('Price alert asset resolution and current prices', () => {
   });
   it('takes token names/symbols from the single existing contract lookup', async () => {
     get.callsFake((_url, _opts, cb) => cb(null, { statusCode: 200, body: { id: 'usd-coin', name: 'USDC', symbol: 'usdc', asset_platform_id: 'ethereum' } }));
-    const resolved = await cg.resolvePriceAlertAsset({ ...token, coin: 'USDC' });
+    const resolved = await cg.resolvePriceAlertAsset({ chain: 'eth', tokenAddress: address.slice(2), coin: 'USDC' });
     expect(resolved).to.deep.equal({ assetKey: `token:eth:${address}`, ...token, providerId: 'usd-coin', name: 'USDC', symbol: 'USDC' });
     expect(get.callCount).to.equal(1);
-    expect(get.firstCall.args[0]).to.include('/v3/coins/ethereum/contract/');
+    expect(get.firstCall.args[0]).to.include('/v3/coins/ethereum/contract/' + address);
     try { await cg.resolvePriceAlertAsset({ ...token, coin: 'DAI' }); throw new Error('Expected mismatch'); }
     catch (err) { expect(err.message).to.equal('tokenAddress does not match coin'); }
   });
@@ -95,10 +97,18 @@ describe('Price alert asset resolution and current prices', () => {
     expect(Object.fromEntries(parsed.searchParams.entries())).to.deep.equal({
       ids: 'bitcoin,usd-coin', vs_currencies: 'usd,cop', include_24hr_change: 'true', include_last_updated_at: 'true', precision: 'full'
     });
-    expect(opts.headers['x-cg-pro-api-key']).to.equal('test-pro-key');
+    expect(opts.headers).to.include({ 'User-Agent': 'bitcore-wallet-service', 'x-cg-pro-api-key': 'test-pro-key' });
     expect(opts.timeout).to.equal(15000);
     expect(cache.checkAndUseGlobalCache.called).to.equal(false);
     expect(readPriceObservation('usd-coin', 'COP', fixture['usd-coin'], now, 300000).observation.change24hPct).to.equal(-6);
+  });
+  it('identifies the service for public price requests without sending a Pro key', async () => {
+    delete config.coinGecko.apiKey;
+    get.callsFake((_url, _opts, cb) => cb(null, { statusCode: 200, body: {} }));
+    await cg.priceAlertPrices(['bitcoin'], ['USD']);
+    const { headers } = get.firstCall.args[1];
+    expect(headers['User-Agent']).to.equal('bitcore-wallet-service');
+    expect(headers).not.to.have.property('x-cg-pro-api-key');
   });
   it('rejects 429 and timeout once without a stale-cache fallback or retry', async () => {
     for (const failure of ['429', 'timeout']) {
@@ -140,6 +150,24 @@ describe('Price alert Braze delivery', () => {
   let log;
   beforeEach(() => { log = sinon.stub(logger, 'info'); });
   afterEach(() => sinon.restore());
+  it('drains analytics in bounded batches after a slow or failed request', () => {
+    const analytics = new PriceAlertAnalytics(priceAlertOptions({ mixpanelToken: 'test-project' }));
+    const http = sinon.stub();
+    analytics.request = http as unknown as typeof analytics.request;
+    const warn = sinon.stub(logger, 'warn');
+    for (let i = 0; i < 205; i++) {
+      analytics.track({ rule, observation, externalUserId: 'user-' + i }, now);
+    }
+    analytics.flush();
+    expect(http.callCount).to.equal(1);
+    expect(http.firstCall.args[0]).to.include({ url: 'https://api.mixpanel.com/track?ip=0', followRedirect: false });
+    http.firstCall.args[1](new Error('request timed out'));
+    http.secondCall.args[1](null, { statusCode: 200 }, 0);
+    http.thirdCall.args[1](null, { statusCode: 200 }, 1);
+    expect(http.getCalls().map(call => call.args[0].body.length)).to.deep.equal([100, 100, 5]);
+    expect(warn.callCount).to.equal(2);
+    expect(http.lastCall.args[0].body[4].properties).to.include({ distinct_id: 'user-204', coin: 'a+b' });
+  });
   it('uses required copy, encoded routing and identical metadata on both platforms', () => {
     const message = priceAlertMessage(rule, observation, now + 10);
     expect(message.apple_push.alert).to.deep.equal({ title: 'Price Alert: A & B', body: 'A & B has moved 5%. View the latest price.' });
@@ -152,6 +180,10 @@ describe('Price alert Braze delivery', () => {
     expect(link.searchParams.get('currencyAbbreviation')).to.equal('a+b');
     expect(link.searchParams.get('tokenAddress')).to.equal(address);
     expect(link.searchParams.get('chain')).to.equal('eth');
+    expect(link.searchParams.get('thresholdPct')).to.equal('5');
+    expect(link.searchParams.get('direction')).to.equal('down');
+    expect(link.searchParams.get('sentAt')).to.equal(String(message.apple_push.extra.sentAt));
+    expect(message.android_push.custom_uri).to.equal(message.apple_push.custom_uri);
     expect(message.apple_push.custom_uri).to.include('a%2Bb');
   });
   it('groups identical messages into <=50 recipients with bounded concurrency and reporting IDs', async () => {

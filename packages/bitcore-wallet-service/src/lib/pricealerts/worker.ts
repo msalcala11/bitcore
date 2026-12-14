@@ -1,11 +1,12 @@
 import { createHash } from 'crypto';
 import logger from '../logger';
 import { priceAlertSetForOwner } from '../model/pricealert';
+import { PriceAlertAnalytics } from './analytics';
 import type { PriceAlertOptions } from './config';
-import type { PriceAlertDelivery, ReservedPriceAlert } from './delivery';
+import type { PriceAlertDelivery, PriceAlertTrigger } from './delivery';
 import type { PriceAlertStorage } from './storage';
 import type { CoinGeckoService } from '../../externalservices/coingecko';
-import type { PriceAlertObservation } from '../model/pricealert';
+import type { PriceAlertObservation, PriceAlertRegistration, PriceAlertRule } from '../model/pricealert';
 
 const FUTURE_TOLERANCE_MS = 30000;
 type ScanOutcome = 'error' | 'stale' | 'capped' | 'complete';
@@ -39,7 +40,8 @@ export class PriceAlertWorker {
   private stopped = true;
 
   constructor(private storage: PriceAlertStorage, private provider: CoinGeckoService,
-    private delivery: PriceAlertDelivery, private options: PriceAlertOptions) {}
+    private delivery: PriceAlertDelivery, private options: PriceAlertOptions,
+    private analytics = new PriceAlertAnalytics(options)) {}
 
   start() {
     if (!this.stopped) return;
@@ -119,9 +121,42 @@ export class PriceAlertWorker {
       logger.error('Price alert poll stopped: %o', { message: err?.message });
       return 'error';
     } finally {
+      this.analytics.flush();
       if (Object.keys(reasons).length) logger.info('Price alert skipped evaluations: %o', reasons);
       this.running = false;
     }
+  }
+
+  private async reserveForDelivery(
+    rule: PriceAlertRule, registration: PriceAlertRegistration | undefined, observation: PriceAlertObservation,
+    now: number, skip: (reason: string) => void
+  ): Promise<PriceAlertTrigger | undefined> {
+    if (!registration || registration.alertSetId !== rule.alertSetId) {
+      skip('unregistered');
+      return;
+    }
+    const trigger = { rule, observation, externalUserId: registration.externalUserId };
+    if (!registration.priceAlertsEnabled || !registration.pushEnabled) {
+      skip(registration.priceAlertsEnabled ? 'push_ineligible' : 'paused');
+      try {
+        if (await this.storage.markSuppressed(rule, now)) {
+          this.analytics.track(trigger, now, registration.priceAlertsEnabled ? 'push_off' : 'price_alerts_off');
+        }
+      } catch {
+        skip('analytics_error');
+      }
+      return;
+    }
+    if (!await this.storage.reserve(rule, observation, now)) {
+      skip('reservation_conflict');
+      return;
+    }
+    if (!await this.storage.reserveDestination(registration.externalUserId, rule.assetKey, now)) {
+      skip('destination_cooldown');
+      this.analytics.track(trigger, now, 'rate_limit');
+      return;
+    }
+    return trigger;
   }
 
   private async scan(observation: PriceAlertObservation, skip: (reason: string) => void): Promise<ScanOutcome> {
@@ -130,7 +165,7 @@ export class PriceAlertWorker {
     let after = start;
     let wrapped = false;
     let outcome: ScanOutcome = 'complete';
-    const reserved: ReservedPriceAlert[] = [];
+    const reserved: PriceAlertTrigger[] = [];
     try {
       scan: while (reserved.length < this.maxReservationsPerMarket) {
         if (Date.now() - observation.observedAt > this.options.maxSourceAgeMs) {
@@ -155,13 +190,8 @@ export class PriceAlertWorker {
             break scan;
           }
           if (reserved.length >= this.maxReservationsPerMarket) break scan;
-          const registration = bySet.get(rule.alertSetId);
-          if (!registration || registration.alertSetId !== rule.alertSetId) skip('unregistered');
-          else if (!registration.priceAlertsEnabled) skip('paused');
-          else if (!registration.pushEnabled) skip('push_ineligible');
-          else if (await this.storage.reserve(rule, observation, now)) {
-            reserved.push({ rule, observation, externalUserId: registration.externalUserId });
-          } else skip('reservation_conflict');
+          const trigger = await this.reserveForDelivery(rule, bySet.get(rule.alertSetId), observation, now, skip);
+          if (trigger) reserved.push(trigger);
           after = rule._id;
           this.positions.set(key, after);
         }
@@ -174,7 +204,9 @@ export class PriceAlertWorker {
     }
     // Even when the next reservation fails or the observation ages, already
     // acknowledged reservations get their one attempt. Nothing releases cooldowns.
-    await this.delivery.send(reserved);
+    await this.delivery.send(reserved, (batch, sentAt) => {
+      for (const item of batch) this.analytics.track(item, sentAt);
+    });
     return outcome;
   }
 }
