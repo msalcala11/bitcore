@@ -45,8 +45,8 @@ globally. Restrict origin access and have ingress set authoritative forwarding h
 ## Rules, cooldown and delivery
 
 - **Asset.** Use `coin=btc` for a native asset or `chain=eth&tokenAddress=<contract>` for a token.
-  The chain and address identify a token. EVM addresses with or without `0x` resolve to the same lowercase,
-  prefixed address. DELETE also disables older records stored without the prefix. Solana stays case-sensitive. CoinGecko supplies
+  The chain and address identify a token. BWS stores one rule per app identity and asset. EVM addresses
+  with or without `0x` resolve to the same lowercase, prefixed address. Solana stays case-sensitive. CoinGecko supplies
   the name, symbol and market ID at creation. Edits, repeat saves and re-enabling reuse the stored
   metadata without calling CoinGecko.
 - **Limit.** `priceAlertsOpts.maxEnabledRules` defaults to **20 enabled alerts per app identity**.
@@ -93,7 +93,8 @@ Each event includes `coin`, `threshold_pct`, `direction`, signed `pct_change` an
 - The destination cooldown produces `suppressed=true` and `suppression_reason=rate_limit` for a blocked
   rule. A qualifying rule with notifications disabled records `push_off` or `price_alerts_off` at most
   once per rule per 24 hours. These preference checks leave the rule eligible immediately on resume.
-  Polls during an existing rule cooldown and worker races produce no additional events.
+  A worker recording a suppression rechecks delivery eligibility atomically. If another worker has
+  already reserved the rule, the stale preference produces no additional event.
 
 For `Price Alert Opened`, read the resolved coin and the link's `thresholdPct`, `direction` and `sentAt`
 on tap. Convert the threshold to a number for `threshold_pct` and compute `minutes_since_sent` from the
@@ -145,7 +146,7 @@ checks expiry atomically, so it can reuse a record before the TTL index removes 
 together because old workers do not check this collection. The worker
 builds indexes for listing rules and scanning markets before polling. Transient connection and index errors, including
 DNS and write-concern timeouts, retry with backoff from one second to one minute. Permanent errors stop
-startup. [Index definitions](src/lib/pricealerts/storage.ts#L57-L64)
+startup. [Index definitions](src/lib/pricealerts/storage.ts#L63-L70)
 
 ### Polling behavior
 

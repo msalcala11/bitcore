@@ -357,39 +357,48 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     expect(resolve.called).to.equal(false);
     expect((await db.getRule(owner(), token.assetKey)).enabled).to.equal(false);
   });
-  it('edits and disables one EVM rule with either spelling of the prefix', async () => {
-    const app = api();
-    const address = 'ab'.repeat(20);
-    const path = '/v1/pricealerts/?chain=eth&tokenAddress=';
-    await register();
-    for (const [first, second] of [[address, '0x' + address], ['0x' + address, address]]) {
-      await call(app, 'put', path + first, { thresholdPct: 10, code: 'USD' }).expect(200);
-      const edit = await call(app, 'put', path + second, { thresholdPct: 5, code: 'USD' }).expect(200);
-      expect(edit.body).to.include({ tokenAddress: '0x' + address, assetKey: 'token:eth:0x' + address });
-      expect(await db.listRules(owner())).to.have.length(1);
-      await call(app, 'delete', path + second).expect(200, { disabled: true });
-      expect(await db.listRules(owner())).to.be.empty;
+  for (const prefix of ['', '0x']) {
+    it(`uses a single EVM rule when initially saved ${prefix ? 'with' : 'without'} 0x`, async () => {
+      const app = api();
+      const address = 'ab'.repeat(20);
+      const first = prefix + address.toUpperCase();
+      const second = (prefix ? '' : '0x') + address;
+      const path = '/v1/pricealerts/?chain=eth&tokenAddress=';
+      const assetKey = 'token:eth:0x' + address;
+      await register();
+      await call(app, 'put', path + first, { thresholdPct: 5, code: 'USD' }).expect(200);
+      const original = await db.getRule(owner(), assetKey);
+      const edit = await call(app, 'put', path + second, { thresholdPct: 20, code: 'USD' }).expect(200);
+      expect(edit.body).to.include({ tokenAddress: '0x' + address, assetKey, thresholdPct: 20 });
+      const rules = await db.listRules(owner());
+      expect(rules).to.have.length(1);
+      expect(rules[0]).to.include({ _id: original._id, assetKey, thresholdPct: 20 });
+      prices.callsFake(async () => market(6));
       await worker().poll();
       expect(sent).to.be.empty;
-    }
-    expect(resolve.callCount).to.equal(1);
-  });
-  it('keeps cooldowns on prefixless legacy rows and disables both stored spellings', async () => {
-    const address = 'ab'.repeat(20);
-    const token = { chain: 'eth', tokenAddress: address };
-    const legacy = { ...token, name: 'Token', symbol: 'ABC', providerId: 'bitcoin', assetKey: 'token:eth:' + address };
-    const key = 'token:eth:0x' + address;
+      prices.callsFake(async () => market(20));
+      await worker().poll();
+      expect(sent).to.have.length(1);
+      await call(app, 'delete', path + second).expect(200, { disabled: true });
+      expect(await db.listRules(owner())).to.be.empty;
+      await call(app, 'put', path + first, { thresholdPct: 5, code: 'USD' }).expect(200);
+      expect(await db.getRule(owner(), assetKey)).to.include({ _id: original._id, nextEligibleAt: now + PRICE_ALERT_COOLDOWN_MS });
+      await worker().poll();
+      expect(sent).to.have.length(1);
+      expect(resolve.callCount).to.equal(1);
+    });
+  }
+  it('keeps Solana mint addresses that differ only in case independent', async () => {
     await register();
-    await db.saveRule(owner(), legacy, 5, 'USD');
-    await worker().poll();
-    expect(sent[0].rule.assetKey).to.equal(key);
-    await service.save(owner(), { ...token, tokenAddress: '0x' + address }, { thresholdPct: 10, code: 'EUR' });
-    expect(await db.listRules(owner())).to.have.length(1);
-    expect(await db.getRule(owner(), key)).to.include({ assetKey: key, thresholdPct: 10, nextEligibleAt: now + PRICE_ALERT_COOLDOWN_MS });
-    expect(resolve.called).to.equal(false);
-    await db.saveRule(owner(), { ...legacy, assetKey: key, tokenAddress: '0x' + address }, 5, 'USD');
-    await service.disable(owner(), token);
-    expect(await db.listRules(owner())).to.be.empty;
+    const mint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+    const other = mint.slice(0, -1) + 'V';
+    for (const tokenAddress of [mint, other]) {
+      await service.save(owner(), { chain: 'sol', tokenAddress }, { thresholdPct: 5, code: 'USD' });
+    }
+    expect(await db.countEnabledRules(owner())).to.equal(2);
+    await service.disable(owner(), { chain: 'sol', tokenAddress: mint });
+    const { alerts } = await service.list(owner());
+    expect(alerts.map(alert => alert.tokenAddress)).to.deep.equal([other]);
   });
   it('caps newly enabled rules but permits editing and idempotent saving', async () => {
     await register();
@@ -744,6 +753,46 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(undefined);
     read.restore(); await db.saveRegistration(owner(), { priceAlertsEnabled: true });
     await w.poll(); expect(sent[0].externalUserId).to.equal('refreshed');
+  });
+
+  it('skips stale push-off analytics if another worker has already reserved the same rule', async () => {
+    await register(owner(), { pushEnabled: false });
+    await rule();
+    const analytics = new PriceAlertAnalytics();
+    const track = sinon.spy(analytics, 'track');
+    const sender = new PriceAlertDelivery(options(), braze);
+    const push = sinon.stub().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
+    sender.request = push as unknown as typeof sender.request;
+    const staleWorker = new PriceAlertWorker(db, provider, sender, options(), analytics);
+    const otherWorker = new PriceAlertWorker(storage.priceAlerts, provider, sender, options(), analytics);
+    const mark = db.markSuppressed.bind(db);
+    // Hold the first worker between reading the old preference and writing the suppression.
+    sinon.stub(db, 'markSuppressed').callsFake(async (candidate, at) => {
+      await service.register(owner(), { pushEnabled: true });
+      await otherWorker.poll();
+      return mark(candidate, at);
+    });
+    expect(await staleWorker.poll()).to.equal('complete');
+    expect(push.callCount).to.equal(1);
+    expect(track.getCalls().map(call => call.args[2] ?? 'accepted')).to.deep.equal(['accepted']);
+    const stored = await db.getRule(owner(), asset.assetKey);
+    expect(stored.lastSuppressedAt).to.equal(undefined);
+    expect(stored.nextEligibleAt).to.equal(now + PRICE_ALERT_COOLDOWN_MS);
+  });
+
+  it('allows suppression at cooldown expiry and immediate delivery after push resumes', async () => {
+    await register(owner(), { pushEnabled: false });
+    const stored = await rule();
+    await db.reserve(stored, observation(), now);
+    clock.tick(PRICE_ALERT_COOLDOWN_MS - 1);
+    expect(await db.markSuppressed(stored, Date.now())).to.equal(false);
+    clock.tick(1);
+    await worker().poll();
+    expect((await db.getRule(owner(), asset.assetKey)).lastSuppressedAt).to.equal(Date.now());
+    expect(sent).to.be.empty;
+    await service.register(owner(), { pushEnabled: true });
+    await worker().poll();
+    expect(sent).to.have.length(1);
   });
 
   it('reports one accepted trigger and suppressed rules without repeating them every poll', async () => {
