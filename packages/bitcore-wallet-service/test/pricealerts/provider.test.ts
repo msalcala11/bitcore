@@ -151,7 +151,10 @@ describe('Price alert Braze delivery', () => {
   beforeEach(() => { log = sinon.stub(logger, 'info'); });
   afterEach(() => sinon.restore());
   it('drains analytics in bounded batches after a slow or failed request', () => {
-    const analytics = new PriceAlertAnalytics(priceAlertOptions({ mixpanelToken: 'test-project' }));
+    const target = validatePriceAlertBrazeSettings({
+      pushServerUrlBraze: 'https://braze.invalid', authorizationKeyBraze: 'push-key', analyticsKeyBraze: 'track-key'
+    });
+    const analytics = new PriceAlertAnalytics(target.analytics);
     const http = sinon.stub();
     analytics.request = http as unknown as typeof analytics.request;
     const warn = sinon.stub(logger, 'warn');
@@ -160,13 +163,38 @@ describe('Price alert Braze delivery', () => {
     }
     analytics.flush();
     expect(http.callCount).to.equal(1);
-    expect(http.firstCall.args[0]).to.include({ url: 'https://api.mixpanel.com/track?ip=0', followRedirect: false });
+    expect(http.firstCall.args[0]).to.include({ url: 'https://braze.invalid/users/track', followRedirect: false, timeout: 5000 });
+    expect(http.firstCall.args[0].headers).to.deep.equal({ Authorization: 'Bearer track-key', 'Content-Type': 'application/json' });
     http.firstCall.args[1](new Error('request timed out'));
-    http.secondCall.args[1](null, { statusCode: 200 }, 0);
-    http.thirdCall.args[1](null, { statusCode: 200 }, 1);
-    expect(http.getCalls().map(call => call.args[0].body.length)).to.deep.equal([100, 100, 5]);
+    http.secondCall.args[1](null, { statusCode: 201 }, { message: 'success', errors: [{ message: 'user-77' }] });
+    http.thirdCall.args[1](null, { statusCode: 201 }, { message: 'success', events_processed: 55 });
+    expect(http.getCalls().map(call => call.args[0].body.events.length)).to.deep.equal([75, 75, 55]);
     expect(warn.callCount).to.equal(2);
-    expect(http.lastCall.args[0].body[4].properties).to.include({ distinct_id: 'user-204', coin: 'a+b' });
+    expect(JSON.stringify(warn.getCalls().map(call => call.args))).not.to.match(/user-77|track-key|push-key/);
+    expect(http.lastCall.args[0].body.events[54]).to.deep.equal({
+      name: 'BitPay App - Price Alert Triggered', external_id: 'user-204', time: new Date(now).toISOString(),
+      _update_existing_only: true,
+      properties: { coin: 'a+b', threshold_pct: 5, direction: 'down', pct_change: -6.12345, suppressed: false }
+    });
+  });
+  it('reports rejected and partially processed batches without retrying or exposing either key', () => {
+    const target = validatePriceAlertBrazeSettings({
+      pushServerUrlBraze: 'https://braze.invalid', authorizationKeyBraze: 'push-key', analyticsKeyBraze: 'track-key'
+    });
+    const analytics = new PriceAlertAnalytics(target.analytics);
+    const http = sinon.stub();
+    analytics.request = http as unknown as typeof analytics.request;
+    const warn = sinon.stub(logger, 'warn');
+    for (const [statusCode, body] of [[403, { message: 'invalid track-key' }], [200, { message: 'error' }],
+      [201, { message: 'success', events_processed: 0 }], [201, { message: 'success' }]]) {
+      analytics.track({ rule, observation, externalUserId: 'private-user' }, now);
+      analytics.flush();
+      http.lastCall.args[1](null, { statusCode, body });
+    }
+    expect(warn.callCount).to.equal(3);
+    expect(JSON.stringify(warn.getCalls().map(call => call.args))).not.to.match(/private-user|track-key|push-key/);
+    expect(http.callCount).to.equal(4);
+    expect(http.getCalls().every(call => call.args[0].headers.Authorization === 'Bearer track-key')).to.equal(true);
   });
   it('uses required copy, encoded routing and identical metadata on both platforms', () => {
     const message = priceAlertMessage(rule, observation, now + 10);

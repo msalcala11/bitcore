@@ -41,7 +41,7 @@ export class PriceAlertWorker {
 
   constructor(private storage: PriceAlertStorage, private provider: CoinGeckoService,
     private delivery: PriceAlertDelivery, private options: PriceAlertOptions,
-    private analytics = new PriceAlertAnalytics(options)) {}
+    private analytics = new PriceAlertAnalytics()) {}
 
   start() {
     if (!this.stopped) return;

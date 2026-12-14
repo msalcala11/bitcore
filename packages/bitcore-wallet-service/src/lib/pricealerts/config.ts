@@ -6,8 +6,6 @@ export const PRICE_ALERT_DEFAULTS = {
   coinGeckoBatchSize: 100,
   brazeTimeoutMs: 10000,
   brazeConcurrency: 2,
-  mixpanelToken: '',
-  mixpanelRegion: 'US',
   maxEnabledRules: 50,
   campaignId: '',
   appleMessageVariationId: '',
@@ -19,29 +17,38 @@ export type PriceAlertOptions = typeof PRICE_ALERT_DEFAULTS;
 export interface PriceAlertBrazeTarget {
   readonly messagesSendUrl: string;
   readonly authorization: string;
+  readonly analytics?: BrazeAnalyticsTarget;
+}
+
+export interface BrazeAnalyticsTarget {
+  readonly usersTrackUrl: string;
+  readonly authorization: string;
 }
 
 const MAX_TIMER_MS = 2_147_483_647;
 
+// Both endpoints use the exact, untrimmed token in their own Bearer header.
+function validBrazeKey(key: unknown): key is string {
+  return typeof key === 'string' && /^[\x21-\x7e]+$/.test(key) && key.toLowerCase() !== 'you_have_to_put_something_here';
+}
+
 export function validatePriceAlertBrazeSettings(
-  settings?: { pushServerUrlBraze?: unknown; authorizationKeyBraze?: unknown },
+  settings?: { pushServerUrlBraze?: unknown; authorizationKeyBraze?: unknown; analyticsKeyBraze?: unknown },
   options: PriceAlertOptions = PRICE_ALERT_DEFAULTS
 ): PriceAlertBrazeTarget {
-  let messagesSendUrl: string;
+  let endpoint: URL;
   try {
     const raw = settings?.pushServerUrlBraze;
     const base = typeof raw === 'string' ? raw.trim() : '';
     if (!/^https?:\/\//i.test(base) || /[\s\p{Cc}\\?#]/u.test(base)) throw new Error();
-    const endpoint = new URL(base);
+    endpoint = new URL(base);
     if (!endpoint.hostname || endpoint.username || endpoint.password) throw new Error();
-    endpoint.pathname = endpoint.pathname.replace(/\/+$/, '') + '/messages/send';
-    messagesSendUrl = endpoint.href;
+    endpoint.pathname = endpoint.pathname.replace(/\/+$/, '') + '/';
   } catch {
     throw new Error('pushNotificationsOpts.pushServerUrlBraze must be an absolute HTTP or HTTPS base URL with an optional path prefix');
   }
   const key = settings?.authorizationKeyBraze;
-  // Delivery uses this value verbatim in a Bearer header. Validate its exact bytes.
-  if (typeof key !== 'string' || !key || /[^\x21-\x7e]/.test(key) || key.toLowerCase() === 'you_have_to_put_something_here') {
+  if (!validBrazeKey(key)) {
     throw new Error('pushNotificationsOpts.authorizationKeyBraze must be a non-placeholder token containing only visible ASCII characters');
   }
   const reporting = ['campaignId', 'appleMessageVariationId', 'androidMessageVariationId'] as const;
@@ -53,7 +60,15 @@ export function validatePriceAlertBrazeSettings(
       }
     }
   }
-  return { messagesSendUrl, authorization: 'Bearer ' + key };
+  const analyticsKey = settings?.analyticsKeyBraze;
+  return {
+    messagesSendUrl: new URL('messages/send', endpoint).href,
+    authorization: 'Bearer ' + key,
+    analytics: validBrazeKey(analyticsKey) ? {
+      usersTrackUrl: new URL('users/track', endpoint).href,
+      authorization: 'Bearer ' + analyticsKey
+    } : undefined
+  };
 }
 
 export function priceAlertOptions(opts: Partial<PriceAlertOptions> = {}): PriceAlertOptions {
@@ -67,12 +82,6 @@ export function priceAlertOptions(opts: Partial<PriceAlertOptions> = {}): PriceA
     }
   }
   if (result.coinGeckoBatchSize > 515) throw new Error('priceAlertsOpts.coinGeckoBatchSize must be <= 515');
-  if (typeof result.mixpanelToken !== 'string' || /\s/.test(result.mixpanelToken)) {
-    throw new Error('Invalid priceAlertsOpts.mixpanelToken');
-  }
-  if (!['US', 'EU', 'IN'].includes(result.mixpanelRegion)) {
-    throw new Error('priceAlertsOpts.mixpanelRegion must be US, EU or IN');
-  }
   for (const key of ['pollIntervalMs', 'brazeTimeoutMs'] as const) {
     if (result[key] > MAX_TIMER_MS) throw new Error(`priceAlertsOpts.${key} must be <= ${MAX_TIMER_MS}`);
   }

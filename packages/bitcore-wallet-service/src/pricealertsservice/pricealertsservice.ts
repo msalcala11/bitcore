@@ -13,6 +13,9 @@ async function start() {
   }
 
   const braze = validatePriceAlertBrazeSettings(config.pushNotificationsOpts, options);
+  if (config.pushNotificationsOpts.analyticsKeyBraze && !braze.analytics) {
+    logger.warn('Invalid pushNotificationsOpts.analyticsKeyBraze. Price alert events will only be logged locally.');
+  }
   const { startPriceAlertWorker } = await import('./run');
   await startPriceAlertWorker(options, braze);
 }

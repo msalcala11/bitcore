@@ -35,6 +35,9 @@ const sign = (message: string, privateKey = key) => Buffer.from(secp256k1.signat
 const owner = (privateKey = key) => hash(Buffer.from(publicKey(privateKey), 'hex')).toString('hex');
 const options = () => priceAlertOptions({ enabled: true, workerEnabled: true });
 const braze = validatePriceAlertBrazeSettings({ pushServerUrlBraze: 'https://braze.invalid', authorizationKeyBraze: 'test' });
+const trackedBraze = validatePriceAlertBrazeSettings({
+  pushServerUrlBraze: 'https://braze.invalid/relay/', authorizationKeyBraze: 'push-key', analyticsKeyBraze: 'events-key'
+});
 const asset = { assetKey: 'native:btc', coin: 'btc', providerId: 'bitcoin', name: 'Bitcoin', symbol: 'BTC' };
 const registerBody = { externalUserId: 'braze-profile', priceAlertsEnabled: true, pushEnabled: true };
 // Keep the MongoDB TTL index from collecting test reservations as historical.
@@ -680,11 +683,13 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
   });
 
   it('reports one accepted trigger and suppressed rules without repeating them every poll', async () => {
-    const opts = priceAlertOptions({ mixpanelToken: 'test-project', mixpanelRegion: 'EU' });
-    const analytics = new PriceAlertAnalytics(opts);
-    const track = sinon.stub().callsFake((_opts, done) => done(null, { statusCode: 200 }, 1));
+    const opts = options();
+    const analytics = new PriceAlertAnalytics(trackedBraze.analytics);
+    const track = sinon.stub().callsFake((req, done) => done(null, { statusCode: 201 }, {
+      message: 'success', events_processed: req.body.events.length
+    }));
     analytics.request = track as unknown as typeof analytics.request;
-    const sender = new PriceAlertDelivery(opts, braze);
+    const sender = new PriceAlertDelivery(opts, trackedBraze);
     const push = sinon.stub().callsFake((_opts, done) => done(null, { statusCode: 201 }, { message: 'success' }));
     sender.request = push as unknown as typeof sender.request;
     const makeWorker = () => new PriceAlertWorker(storage.priceAlerts, provider, sender, opts, analytics);
@@ -697,6 +702,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     clock.tick(60_000);
     await makeWorker().poll();
     expect(push.callCount).to.equal(1);
+    expect(push.firstCall.args[0].url).to.equal('https://braze.invalid/relay/messages/send');
+    expect(push.firstCall.args[0].headers.Authorization).to.equal('Bearer push-key');
     expect(push.firstCall.args[0].body.external_user_ids).to.deep.equal(['braze-profile']);
     const messages = push.firstCall.args[0].body.messages;
     const link = new URL(messages.android_push.custom_uri);
@@ -705,29 +712,33 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       thresholdPct: '5', direction: 'down', sentAt: String(now)
     });
     expect(messages.apple_push.extra.sentAt).to.equal(now);
-    const events = track.getCalls().flatMap(call => call.args[0].body);
-    expect(track.firstCall.args[0]).to.include({ method: 'POST', url: 'https://api-eu.mixpanel.com/track?ip=0' });
+    const events = track.getCalls().flatMap(call => call.args[0].body.events);
+    expect(track.firstCall.args[0]).to.include({ method: 'POST', url: 'https://braze.invalid/relay/users/track' });
+    expect(track.firstCall.args[0].headers.Authorization).to.equal('Bearer events-key');
     expect(events).to.have.length(4);
     for (const event of events) {
-      expect(event.event).to.equal('Price Alert Triggered');
-      expect(event.properties).to.include({ token: 'test-project', coin: 'btc', threshold_pct: 5,
-        direction: 'down', pct_change: -10.2, time: now / 1000 });
+      expect(event).to.have.keys('name', 'external_id', 'time', '_update_existing_only', 'properties');
+      expect(event).to.include({
+        name: 'BitPay App - Price Alert Triggered', time: new Date(now).toISOString(), _update_existing_only: true
+      });
+      expect(event.properties).to.include({ coin: 'btc', threshold_pct: 5, direction: 'down', pct_change: -10.2 });
     }
-    expect(new Set(events.map(event => event.properties.$insert_id)).size).to.equal(4);
-    expect(events.filter(event => !event.properties.suppressed).map(event => event.properties.distinct_id))
+    expect(events.filter(event => !event.properties.suppressed).map(event => event.external_id))
       .to.deep.equal(['braze-profile']);
     expect(events.filter(event => event.properties.suppressed).map(event => event.properties.suppression_reason).sort())
       .to.deep.equal(['price_alerts_off', 'push_off', 'rate_limit']);
     await register('paused');
     await makeWorker().poll();
     expect(push.callCount).to.equal(2);
-    expect(track.lastCall.args[0].body[0].properties).to.include({ suppressed: false, distinct_id: 'profile-paused' });
+    const resumed = track.lastCall.args[0].body.events[0];
+    expect(resumed.external_id).to.equal('profile-paused');
+    expect(resumed.properties.suppressed).to.equal(false);
   });
 
   it('tracks each accepted recipient but never treats rejected or unknown Braze responses as sends', async () => {
-    const opts = priceAlertOptions({ mixpanelToken: 'test-project' });
-    const analytics = new PriceAlertAnalytics(opts);
-    const track = sinon.stub().throws(new Error('analytics unavailable'));
+    const opts = options();
+    const analytics = new PriceAlertAnalytics(trackedBraze.analytics);
+    const track = sinon.stub().throws(new Error('analytics unavailable for events-key'));
     analytics.request = track as unknown as typeof analytics.request;
     const warn = sinon.stub(logger, 'warn');
     const sender = new PriceAlertDelivery(opts, braze);
@@ -745,15 +756,15 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     }
     expect(push.callCount).to.equal(3);
     expect(track.callCount).to.equal(1);
-    const events = track.firstCall.args[0].body;
-    expect(events.map(e => e.properties.distinct_id).sort()).to.deep.equal(['profile-a', 'profile-b']);
+    const events = track.firstCall.args[0].body.events;
+    expect(events.map(e => e.external_id).sort()).to.deep.equal(['profile-a', 'profile-b']);
     expect(events[0].properties).to.include({ suppressed: false, direction: 'up', pct_change: 10.2 });
     expect(warn.callCount).to.equal(1);
-    expect(JSON.stringify(warn.firstCall.args)).not.to.match(/test-project|profile-/);
+    expect(JSON.stringify(warn.firstCall.args)).not.to.match(/events-key|profile-/);
   });
 
-  it('logs only non-identifying event properties when Mixpanel is unconfigured', async () => {
-    const analytics = new PriceAlertAnalytics(options());
+  it('logs only non-identifying event properties when the analytics key is absent', async () => {
+    const analytics = new PriceAlertAnalytics(braze.analytics);
     const http = sinon.stub();
     analytics.request = http as unknown as typeof analytics.request;
     const token = { ...asset, symbol: 'USDC', coin: undefined };
@@ -761,7 +772,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     analytics.flush();
     expect(http.called).to.equal(false);
     const log = (logger.info as sinon.SinonStub).lastCall.args;
-    expect(log[1]).to.equal('Price Alert Triggered');
+    expect(log[1]).to.equal('BitPay App - Price Alert Triggered');
     expect(log[2]).to.deep.equal({ coin: 'usdc', threshold_pct: 5, direction: 'up', pct_change: 10.2, suppressed: false });
   });
 
@@ -1062,12 +1073,6 @@ describe('Price alert primary reads and configuration', () => {
       expect(() => priceAlertOptions(options as any)).to.throw();
     }
     expect(priceAlertOptions({ coinGeckoBatchSize: 515 }).coinGeckoBatchSize).to.equal(515);
-  });
-  it('validates the analytics configuration without disclosing the project token', () => {
-    expect(priceAlertOptions()).to.include({ mixpanelToken: '', mixpanelRegion: 'US' });
-    expect(() => priceAlertOptions({ mixpanelToken: 'test token' })).to.throw('Invalid priceAlertsOpts.mixpanelToken');
-    expect(() => priceAlertOptions({ mixpanelRegion: 'other' })).to.throw('mixpanelRegion');
-    expect(priceAlertOptions({ mixpanelRegion: 'IN' }).mixpanelRegion).to.equal('IN');
   });
   it('enforces the Node timer range only on options used as timer delays', () => {
     const max = 2_147_483_647;

@@ -70,11 +70,17 @@ values and route tokens by chain and address. Current app routing covers default
 
 ### Analytics
 
-To send `Price Alert Triggered` to the app's Mixpanel project, set `priceAlertsOpts.mixpanelToken` to
-its project token and `mixpanelRegion` to `US` (default), `EU` or `IN`. The worker uses the same
-external user ID as the app's Mixpanel `distinct_id`. With an empty token, BWS logs the event
-locally without identifiers. Analytics requests are batched and best effort. Failed requests and
-queue overflow produce warnings and never cause a push retry.
+Set `pushNotificationsOpts.analyticsKeyBraze` to a separate Braze REST API key with the `users.track`
+permission. The worker sends `BitPay App - Price Alert Triggered` using the app's event naming convention.
+It uses the configured Braze base URL for both requests. Only `/messages/send` uses `authorizationKeyBraze`.
+If the analytics key is missing, empty or malformed, the worker logs events locally without user identifiers
+and continues sending pushes. An invalid nonempty setting also produces a startup warning.
+
+The worker batches up to 75 events per [`/users/track` request](https://www.braze.com/docs/api/endpoints/user_data/post_user_track/).
+Each [event](https://www.braze.com/docs/api/objects_filters/event_object/) uses the registration's
+`external_id`, an ISO 8601 timestamp and `_update_existing_only: true` so analytics cannot create profiles.
+Braze Currents can forward these custom events to downstream analytics. Failed or partially accepted
+batches and queue overflow produce warnings. Tracking runs independently of push delivery, with no retries.
 
 Each event includes `coin`, `threshold_pct`, `direction`, signed `pct_change` and `suppressed`.
 
@@ -106,7 +112,7 @@ policy, CoinGecko Demo keys, account sync and orphan cleanup are deferred.
 
 `priceAlertsOpts.enabled` and `priceAlertsOpts.workerEnabled` both default to `true`. A deployment can
 omit the entire `priceAlertsOpts` block. Explicit values in deployment config take precedence at startup.
-[Configuration defaults](bws.example.config.js#L124-L139)
+[Configuration defaults](bws.example.config.js#L116-L139)
 
 - **Normal deployment.** With `coinGecko.api` (and an optional Pro `apiKey`) and valid Braze URL and send key
   configured, start BWS normally. The API serves the routes and the standard launchers start the polling worker.
@@ -120,7 +126,7 @@ For deployments that launch processes individually, compile BWS and run
 Each additional worker polls CoinGecko independently.
 
 The enabled worker validates Braze settings locally before connecting to MongoDB. It trims
-`pushNotificationsOpts.pushServerUrlBraze` and builds `/messages/send` once from the HTTP(S) base and
+`pushNotificationsOpts.pushServerUrlBraze` and builds `/messages/send` and optional `/users/track` from the HTTP(S) base and
 optional path prefix. Use a non-placeholder `authorizationKeyBraze` of visible ASCII characters without
 whitespace. Set the campaign ID and both platform variation IDs together or leave all three empty.
 These startup checks run without contacting Braze. Direct sends honor Braze subscriptions.

@@ -2,6 +2,7 @@ import { promisify } from 'util';
 import config from '../config';
 import { CoinGeckoService } from '../externalservices/coingecko';
 import logger from '../lib/logger';
+import { PriceAlertAnalytics } from '../lib/pricealerts/analytics';
 import { PriceAlertDelivery } from '../lib/pricealerts/delivery';
 import { PriceAlertWorker } from '../lib/pricealerts/worker';
 import { Storage } from '../lib/storage';
@@ -17,8 +18,9 @@ export async function startPriceAlertWorker(options: PriceAlertOptions, braze: P
     const code = Number.isSafeInteger(err?.code) ? ` (code ${err.code})` : '';
     throw new Error(`MongoDB connection or price alert index initialization failed${code}`);
   }
+  const { analytics, ...push } = braze;
   const worker = new PriceAlertWorker(storage.priceAlerts, new CoinGeckoService(storage),
-    new PriceAlertDelivery(options, braze), options);
+    new PriceAlertDelivery(options, push), options, new PriceAlertAnalytics(analytics));
   worker.start();
   logger.info('Price alert service started');
 }

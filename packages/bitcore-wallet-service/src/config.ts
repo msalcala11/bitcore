@@ -160,7 +160,8 @@ const Config = (): any => {
       pushServerUrl: 'https://fcm.googleapis.com/fcm',
       pushServerUrlBraze: 'https://rest.iad-05.braze.com',
       authorizationKey: 'You_have_to_put_something_here',
-      authorizationKeyBraze: 'You_have_to_put_something_here'
+      authorizationKeyBraze: 'You_have_to_put_something_here',
+      analyticsKeyBraze: ''
     },
     priceAlertsOpts: { ...PRICE_ALERT_DEFAULTS },
     fiatRateServiceOpts: {

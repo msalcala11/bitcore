@@ -119,7 +119,9 @@ module.exports = {
     defaultUnit: 'btc',
     subjectPrefix: '',
     pushServerUrl: 'https://fcm.googleapis.com/fcm',
-    authorizationKey: 'You_have_to_put_something_here'
+    authorizationKey: 'You_have_to_put_something_here',
+    // Optional users.track key for price alert events. Pushes still use authorizationKeyBraze.
+    analyticsKeyBraze: ''
   },
   // Price alerts run by default. Set workerEnabled to false for API-only operation.
   priceAlertsOpts: {
@@ -130,9 +132,6 @@ module.exports = {
     coinGeckoBatchSize: 100, // maximum 515
     brazeTimeoutMs: 10000,
     brazeConcurrency: 2,
-    // Use the app's Mixpanel project. Leave empty for local event logging only.
-    mixpanelToken: '',
-    mixpanelRegion: 'US', // US, EU or IN
     maxEnabledRules: 50,
     campaignId: '',
     appleMessageVariationId: '',

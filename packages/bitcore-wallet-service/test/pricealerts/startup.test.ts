@@ -54,6 +54,26 @@ describe('Price alert daemon startup', function() {
     expect(() => validatePriceAlertBrazeSettings()).to.throw('pushServerUrlBraze');
   });
 
+  it('keeps push enabled without falling back to the send key for analytics', () => {
+    for (const analyticsKeyBraze of [undefined, null, '', '  ', 'bad\nkey', 'You_have_to_put_something_here', 1234]) {
+      const target = validatePriceAlertBrazeSettings({ ...valid, analyticsKeyBraze });
+      expect(target.analytics).to.equal(undefined);
+      expect(target.authorization).to.equal('Bearer ' + valid.authorizationKeyBraze);
+    }
+    expect(() => validatePriceAlertBrazeSettings({ ...valid, authorizationKeyBraze: '', analyticsKeyBraze: 'track' }))
+      .to.throw('authorizationKeyBraze');
+  });
+
+  it('derives both endpoints from the same validated base and keeps credentials separate', () => {
+    const settings = { ...valid, pushServerUrlBraze: ' https://braze.invalid/relay/v1///\n', analyticsKeyBraze: 'track' };
+    const target = validatePriceAlertBrazeSettings(settings);
+    expect(target).to.deep.equal({
+      messagesSendUrl: 'https://braze.invalid/relay/v1/messages/send',
+      authorization: 'Bearer ' + valid.authorizationKeyBraze,
+      analytics: { usersTrackUrl: 'https://braze.invalid/relay/v1/users/track', authorization: 'Bearer track' }
+    });
+  });
+
   it('accepts either untracked sending or a complete two-platform campaign', () => {
     expect(() => validatePriceAlertBrazeSettings(valid, priceAlertOptions())).not.to.throw();
     const reporting = { campaignId: 'campaign', appleMessageVariationId: 'apple', androidMessageVariationId: 'android' };
