@@ -80,6 +80,7 @@ describe('Price alert asset resolution and current prices', () => {
     let saved;
     const storage: any = {
       getRegistration: async () => ({ priceAlertsEnabled: true }), getRule: async () => saved,
+      withRuleLock: (_owner, task) => task(),
       countEnabledRules: async () => 0,
       saveRule: async (_owner, asset, thresholdPct, code) => { saved = { ...asset, thresholdPct, code }; }
     };

@@ -48,7 +48,11 @@ globally. Restrict origin access and have ingress set authoritative forwarding h
   The chain and address identify a token. EVM addresses with or without `0x` resolve to the same lowercase,
   prefixed address. DELETE also disables older records stored without the prefix. Solana stays case-sensitive. CoinGecko supplies
   the name, symbol and market ID at creation. Edits, repeat saves and re-enabling reuse the stored
-  metadata without calling CoinGecko. Concurrent saves can exceed the default cap of 50 enabled rules per set.
+  metadata without calling CoinGecko.
+- **Limit.** `priceAlertsOpts.maxEnabledRules` defaults to **20 enabled alerts per app identity**.
+  Pausing notifications keeps those slots occupied. Disabling a rule frees a slot. At or above the
+  limit, edits and repeated saves still work, but new alerts and re-enables return `PRICE_ALERTS_LIMIT`.
+  Lowering the setting preserves existing rules. The app enforces its watchlist limit independently.
 - **Threshold.** Choose 5, 10, 15 or 20 and a supported fiat code. A fresh CoinGecko quote qualifies when
   `abs(change24hPct) >= thresholdPct` in that fiat, including for stablecoins. An already qualifying market
   can trigger a new rule immediately and trigger again after cooldown. [Supported fiat codes](src/lib/common/defaults.ts#L471)
@@ -114,6 +118,9 @@ policy, CoinGecko Demo keys, account sync and orphan cleanup are deferred.
 omit the entire `priceAlertsOpts` block. Explicit values in deployment config take precedence at startup.
 [Configuration defaults](bws.example.config.js#L116-L139)
 
+Use the same limit on all API instances. They share a MongoDB lock per alert set for saves and
+disables. New asset lookups run outside the lock, and the API rechecks capacity before writing.
+
 - **Normal deployment.** With `coinGecko.api` (and an optional Pro `apiKey`) and valid Braze URL and send key
   configured, start BWS normally. The API serves the routes and the standard launchers start the polling worker.
 - **API only.** Set `priceAlertsOpts.workerEnabled` to `false` and restart the workers. They stay idle while the
@@ -138,7 +145,7 @@ checks expiry atomically, so it can reuse a record before the TTL index removes 
 together because old workers do not check this collection. The worker
 builds indexes for listing rules and scanning markets before polling. Transient connection and index errors, including
 DNS and write-concern timeouts, retry with backoff from one second to one minute. Permanent errors stop
-startup. [Index definitions](src/lib/pricealerts/storage.ts#L39-L46)
+startup. [Index definitions](src/lib/pricealerts/storage.ts#L57-L64)
 
 ### Polling behavior
 

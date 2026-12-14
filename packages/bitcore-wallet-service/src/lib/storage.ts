@@ -69,7 +69,7 @@ export class Storage {
   }
 
   get priceAlerts(): PriceAlertStorage {
-    return new PriceAlertStorage(this.db);
+    return new PriceAlertStorage(this);
   }
 
   static createIndexes(db) {

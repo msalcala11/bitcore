@@ -403,6 +403,70 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     try { await service.save(owner(), { coin: 'btc' }, { thresholdPct: 5, code: 'USD' }); throw new Error('Expected limit'); }
     catch (err) { expect(err.code).to.equal('PRICE_ALERTS_LIMIT'); }
   });
+
+  it('admits exactly one concurrent save for the 20th slot across API instances', async () => {
+    delete config.priceAlertsOpts;
+    await register();
+    for (let i = 0; i < 19; i++) {
+      await rule(owner(), 'USD', 5, { ...asset, assetKey: 'asset-' + i });
+    }
+    // Both API instances see room before either provider lookup finishes.
+    let release: () => void;
+    const ready = new Promise<void>(done => { release = done; });
+    resolve.callsFake(async query => {
+      if (resolve.callCount === 2) release();
+      await ready;
+      return { ...asset, ...canonicalCoinGeckoAsset(query) };
+    });
+    const body = { thresholdPct: 10, code: 'USD' };
+    const responses = await Promise.all(['btc', 'eth'].map(coin =>
+      call(api(), 'put', '/v1/pricealerts/?coin=' + coin, body)));
+    expect(responses.map(r => r.status).sort()).to.deep.equal([200, 400]);
+    expect(responses.find(r => r.status === 400).body.code).to.equal('PRICE_ALERTS_LIMIT');
+    expect(await db.countEnabledRules(owner())).to.equal(20);
+    const winner = responses.find(r => r.status === 200).body.coin;
+    await call(api(), 'put', '/v1/pricealerts/?coin=' + winner, { ...body, thresholdPct: 15 }).expect(200);
+    await call(api(), 'put', '/v1/pricealerts/?coin=ltc', body).expect(400);
+    expect(resolve.callCount).to.equal(2);
+  });
+
+  it('serializes re-enables at a configured limit and lets identical retries edit the winner', async () => {
+    await register();
+    const services = [db, storage.priceAlerts].map(store => new PriceAlertService(store, provider, priceAlertOptions({ maxEnabledRules: 1 })));
+    const body = { thresholdPct: 5, code: 'USD' };
+    const coins = ['btc', 'eth'];
+    for (const coin of coins) {
+      await service.save(owner(), { coin }, body);
+      await service.disable(owner(), { coin });
+    }
+    resolve.resetHistory();
+    const saves = await Promise.allSettled(coins.map((coin, i) => services[i].save(owner(), { coin }, body)));
+    expect(saves.filter(r => r.status === 'fulfilled')).to.have.length(1);
+    expect(saves.find(r => r.status === 'rejected')).to.have.nested.property('reason.code', 'PRICE_ALERTS_LIMIT');
+    const enabled = await db.listRules(owner());
+    expect(enabled).to.have.length(1);
+    const coin = enabled[0].coin;
+    await services[0].disable(owner(), { coin });
+    await Promise.all(services.map(s => s.save(owner(), { coin }, body)));
+    expect(await db.countEnabledRules(owner())).to.equal(1);
+    expect(resolve.called).to.equal(false);
+  });
+
+  it('allows existing rules to be edited or disabled after lowering the limit', async () => {
+    await register();
+    const body = { thresholdPct: 5, code: 'USD' };
+    for (const coin of ['btc', 'eth']) await service.save(owner(), { coin }, body);
+    const limited = new PriceAlertService(db, provider, priceAlertOptions({ maxEnabledRules: 1 }));
+    await limited.save(owner(), { coin: 'btc' }, { ...body, thresholdPct: 10 });
+    expect(await db.countEnabledRules(owner())).to.equal(2);
+    await limited.disable(owner(), { coin: 'btc' });
+    const failure = await limited.save(owner(), { coin: 'btc' }, body).catch(err => err);
+    expect(failure.code).to.equal('PRICE_ALERTS_LIMIT');
+    await limited.disable(owner(), { coin: 'eth' });
+    await limited.save(owner(), { coin: 'btc' }, body);
+    expect(await db.countEnabledRules(owner())).to.equal(1);
+  });
+
   it('enforces uniqueness under concurrent upserts before secondary indexes exist', async () => {
     await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES).dropIndexes();
     await Promise.all(Array.from({ length: 12 }, () => register()));
@@ -548,7 +612,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     for (const result of [{ result: { ok: 1 } }, { result: { ok: 0 }, matchedCount: 1, modifiedCount: 1 },
       { result: { ok: 1, writeConcernError: {} }, matchedCount: 1, modifiedCount: 1 }, { result: { ok: 1 }, matchedCount: 1, modifiedCount: 0 }]) {
       const collection = { updateOne: sinon.stub().resolves(result) };
-      const uncertain = new PriceAlertStorage({ collection: () => collection } as any);
+      const uncertain = new Storage({ db: { collection: () => collection } as any }).priceAlerts;
       let failed = false;
       try { await uncertain.reserve(stored, observation(), now); } catch { failed = true; }
       expect(failed).to.equal(true);
@@ -649,7 +713,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     expect(reserve.callCount).to.equal(2);
     expect(sent).to.have.length(1);
     const collection = { updateOne: sinon.stub().resolves({ result: { ok: 1 } }) };
-    const uncertain = new PriceAlertStorage({ collection: () => collection } as any);
+    const uncertain = new Storage({ db: { collection: () => collection } as any }).priceAlerts;
     const failure = await uncertain.reserveDestination('a', 'native:btc', now).catch(err => err);
     expect(failure).to.be.instanceOf(Error);
   });
@@ -1058,7 +1122,7 @@ describe('Price alert primary reads and configuration', () => {
     const cursor = { sort: sinon.stub().returnsThis(), limit: sinon.stub().returnsThis(), toArray: async () => [] };
     const collection = { findOne: sinon.stub().resolves(null), find: sinon.stub().returns(cursor),
       countDocuments: sinon.stub().resolves(0), aggregate: sinon.stub().returns(cursor) };
-    const storage = new PriceAlertStorage({ collection: () => collection } as any);
+    const storage = new Storage({ db: { collection: () => collection } as any }).priceAlerts;
     await storage.getRegistration('owner'); await storage.getRule('owner', 'native:btc');
     await storage.listRules('owner'); await storage.countEnabledRules('owner');
     await storage.markets(); await storage.registrationsForRules([]);
@@ -1068,7 +1132,7 @@ describe('Price alert primary reads and configuration', () => {
     }
   });
   it('defaults both switches on and rejects unbounded/invalid numeric settings', () => {
-    expect(priceAlertOptions()).to.include({ enabled: true, workerEnabled: true, coinGeckoBatchSize: 100, maxEnabledRules: 50 });
+    expect(priceAlertOptions()).to.include({ enabled: true, workerEnabled: true, coinGeckoBatchSize: 100, maxEnabledRules: 20 });
     for (const options of [{ coinGeckoBatchSize: 516 }, { maxEnabledRules: 0 }, { brazeConcurrency: NaN }, { pollIntervalMs: -1 }, { enabled: 'true' }]) {
       expect(() => priceAlertOptions(options as any)).to.throw();
     }

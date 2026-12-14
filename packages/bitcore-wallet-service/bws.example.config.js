@@ -132,7 +132,7 @@ module.exports = {
     coinGeckoBatchSize: 100, // maximum 515
     brazeTimeoutMs: 10000,
     brazeConcurrency: 2,
-    maxEnabledRules: 50,
+    maxEnabledRules: 20,
     campaignId: '',
     appleMessageVariationId: '',
     androidMessageVariationId: ''

@@ -1,6 +1,8 @@
 import { createHash } from 'crypto';
+import { Lock } from '../lock';
 import { priceAlertSetForOwner, priceAlertToken } from '../model/pricealert';
 import type { PriceAlertObservation, PriceAlertRegistration, PriceAlertRule, ResolvedPriceAlertAsset } from '../model/pricealert';
+import type { Storage } from '../storage';
 import type { Db, UpdateWriteOpResult } from 'mongodb';
 
 export const PRICE_ALERT_COLLECTIONS = {
@@ -26,7 +28,23 @@ function checkAcknowledgement(result: UpdateWriteOpResult) {
 }
 
 export class PriceAlertStorage {
-  constructor(private db: Db) {}
+  private readonly db: Db;
+  private readonly lock: Lock;
+
+  constructor(storage: Storage) {
+    this.db = storage.db;
+    this.lock = new Lock(storage);
+  }
+
+  // All API processes use the same lock for changes to an alert set's membership.
+  withRuleLock<T>(ownerId: string, task: () => Promise<T>): Promise<T> {
+    const token = 'price-alerts:' + priceAlertSetForOwner(ownerId);
+    return new Promise((resolve, reject) => {
+      this.lock.runLocked(token, { waitTime: 5000 },
+        (err, result) => err ? reject(err) : resolve(result),
+        done => Promise.resolve().then(task).then(result => done(null, result), done));
+    });
+  }
 
   private get registrations() {
     return this.db.collection<PriceAlertRegistration>(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_REGISTRATIONS);

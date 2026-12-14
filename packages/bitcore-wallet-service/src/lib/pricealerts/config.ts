@@ -6,7 +6,7 @@ export const PRICE_ALERT_DEFAULTS = {
   coinGeckoBatchSize: 100,
   brazeTimeoutMs: 10000,
   brazeConcurrency: 2,
-  maxEnabledRules: 50,
+  maxEnabledRules: 20,
   campaignId: '',
   appleMessageVariationId: '',
   androidMessageVariationId: ''

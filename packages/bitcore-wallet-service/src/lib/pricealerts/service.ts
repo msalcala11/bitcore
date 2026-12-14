@@ -3,7 +3,7 @@ import { Defaults } from '../common/defaults';
 import { ClientError } from '../errors/clienterror';
 import type { PriceAlertOptions } from './config';
 import type { PriceAlertStorage } from './storage';
-import type { PriceAlertRegistration, PriceAlertRule } from '../model/pricealert';
+import type { PriceAlertRegistration, PriceAlertRule, ResolvedPriceAlertAsset } from '../model/pricealert';
 
 const registrationFields = ['externalUserId', 'priceAlertsEnabled', 'pushEnabled'];
 
@@ -88,22 +88,32 @@ export class PriceAlertService {
     if (!Defaults.FIAT_CURRENCIES.some(fiat => fiat.code === code)) throw new ClientError('BADREQUEST', 'Unsupported fiat code');
     const selector = this.validateSelector(query);
     if (!await this.storage.getRegistration(ownerId)) throw new ClientError('PRICE_ALERTS_UNREGISTERED', 'Register before saving alerts');
-    const current = await this.storage.getRule(ownerId, selector.assetKey);
-    if (!current?.enabled && await this.storage.countEnabledRules(ownerId) >= this.options.maxEnabledRules) {
-      throw new ClientError('PRICE_ALERTS_LIMIT', 'Maximum enabled price alerts reached');
-    }
-    // Metadata is captured at creation, not silently refreshed on identical retries.
-    const storedAsset = current ? {
-      ...selector, providerId: current.providerId, name: current.name, symbol: current.symbol
-    } : await this.provider.resolvePriceAlertAsset(query).catch(PriceAlertAssetError.rethrow);
-    if (storedAsset.tokenAddress) delete storedAsset.coin;
-    await this.storage.saveRule(ownerId, storedAsset, body.thresholdPct as number, code, current?._id);
-    return publicRule(await this.storage.getRule(ownerId, selector.assetKey));
+
+    const saveIfResolved = (resolved?: ResolvedPriceAlertAsset) => this.storage.withRuleLock(ownerId, async () => {
+      const current = await this.storage.getRule(ownerId, selector.assetKey);
+      if (!current?.enabled && await this.storage.countEnabledRules(ownerId) >= this.options.maxEnabledRules) {
+        throw new ClientError('PRICE_ALERTS_LIMIT', 'Maximum enabled price alerts reached');
+      }
+      if (!current && !resolved) return null;
+      // A competing save may have created this rule while CoinGecko was resolving it.
+      const storedAsset = current ? {
+        ...selector, providerId: current.providerId, name: current.name, symbol: current.symbol
+      } : resolved;
+      if (storedAsset.tokenAddress) delete storedAsset.coin;
+      await this.storage.saveRule(ownerId, storedAsset, body.thresholdPct as number, code, current?._id);
+      return publicRule(await this.storage.getRule(ownerId, selector.assetKey));
+    });
+
+    // Resolve new assets outside the lock, then recheck capacity before writing.
+    const saved = await saveIfResolved();
+    if (saved) return saved;
+    const resolved = await this.provider.resolvePriceAlertAsset(query).catch(PriceAlertAssetError.rethrow);
+    return saveIfResolved(resolved);
   }
 
   async disable(ownerId: string, query: Record<string, unknown>) {
     const asset = this.validateSelector(query, true);
-    await this.storage.disableRule(ownerId, asset.assetKey);
+    await this.storage.withRuleLock(ownerId, () => this.storage.disableRule(ownerId, asset.assetKey));
     return { disabled: true };
   }
 }
