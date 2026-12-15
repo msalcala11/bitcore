@@ -6,6 +6,8 @@ export const PRICE_ALERT_DEFAULTS = {
   coinGeckoBatchSize: 100,
   brazeTimeoutMs: 10000,
   brazeConcurrency: 4,
+  brazeFailureThreshold: 5,
+  brazeRecoveryDelayMs: 60000,
   maxReservationsPerMarket: 48,
   maxOutstandingDeliveries: 48,
   maxEnabledRules: 20,
@@ -28,7 +30,7 @@ export interface BrazeAnalyticsTarget {
   readonly authorization: string;
 }
 
-const MAX_TIMER_MS = 2_147_483_647;
+export const MAX_TIMER_MS = 2_147_483_647;
 
 // Both endpoints use the exact, untrimmed token in their own Bearer header.
 function validBrazeKey(key: unknown): key is string {
@@ -106,13 +108,13 @@ export function priceAlertOptions(opts: Partial<PriceAlertOptions> = {}): PriceA
     if (typeof result[key] !== 'boolean') throw new Error(`priceAlertsOpts.${key} must be boolean`);
   }
   for (const key of ['pollIntervalMs', 'maxSourceAgeMs', 'coinGeckoBatchSize', 'brazeTimeoutMs', 'brazeConcurrency',
-    'maxReservationsPerMarket', 'maxOutstandingDeliveries', 'maxEnabledRules']) {
+    'brazeFailureThreshold', 'brazeRecoveryDelayMs', 'maxReservationsPerMarket', 'maxOutstandingDeliveries', 'maxEnabledRules']) {
     if (!Number.isSafeInteger(result[key]) || result[key] <= 0) {
       throw new Error(`priceAlertsOpts.${key} must be a positive integer`);
     }
   }
   if (result.coinGeckoBatchSize > 515) throw new Error('priceAlertsOpts.coinGeckoBatchSize must be <= 515');
-  for (const key of ['pollIntervalMs', 'brazeTimeoutMs'] as const) {
+  for (const key of ['pollIntervalMs', 'brazeTimeoutMs', 'brazeRecoveryDelayMs'] as const) {
     if (result[key] > MAX_TIMER_MS) throw new Error(`priceAlertsOpts.${key} must be <= ${MAX_TIMER_MS}`);
   }
   return result;

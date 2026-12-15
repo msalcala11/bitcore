@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import logger from '../logger';
 import { normalizeBrazeDeviceId, priceAlertSetForOwner } from '../model/pricealert';
 import { PriceAlertAnalytics } from './analytics';
+import { BrazeCircuitBreaker } from './brazeCircuitBreaker';
 import type { PriceAlertOptions } from './config';
 import type { PriceAlertDelivery, PriceAlertDeliveryPool, PriceAlertTrigger } from './delivery';
 import type { PriceAlertStorage } from './storage';
@@ -9,8 +10,8 @@ import type { CoinGeckoService } from '../../externalservices/coingecko';
 import type { PriceAlertObservation, PriceAlertRegistration, PriceAlertRule } from '../model/pricealert';
 
 const FUTURE_TOLERANCE_MS = 30000;
-type ScanOutcome = 'error' | 'stale' | 'capped' | 'complete';
-type PollOutcome = 'error' | 'idle' | 'complete';
+type ScanOutcome = 'error' | 'stale' | 'capped' | 'complete' | 'paused';
+type PollOutcome = 'error' | 'idle' | 'complete' | 'paused';
 
 export function readPriceObservation(providerId: string, code: string, data, now: number, maxAge: number): { observation?: PriceAlertObservation; reason?: string } {
   const currency = code.toLowerCase();
@@ -38,11 +39,13 @@ export class PriceAlertWorker {
   private running = false;
   private timer: NodeJS.Timeout;
   private stopped = true;
+  private readonly circuit: BrazeCircuitBreaker;
 
   constructor(private storage: PriceAlertStorage, private provider: CoinGeckoService,
     private delivery: PriceAlertDelivery, private options: PriceAlertOptions,
     private analytics = new PriceAlertAnalytics()) {
     this.maxReservationsPerMarket = options.maxReservationsPerMarket;
+    this.circuit = new BrazeCircuitBreaker(options);
   }
 
   start() {
@@ -55,7 +58,7 @@ export class PriceAlertWorker {
       const delay = outcome === 'complete'
         ? Math.max(0, startedAt + this.options.pollIntervalMs - Date.now())
         : this.options.pollIntervalMs;
-      if (!this.stopped) this.timer = setTimeout(tick, delay);
+      if (!this.stopped) this.timer = setTimeout(tick, this.circuit.paused ? this.circuit.delayMs : delay);
     };
     void tick();
   }
@@ -67,12 +70,13 @@ export class PriceAlertWorker {
 
   async poll(): Promise<PollOutcome> {
     if (this.running || !this.options.enabled || !this.options.workerEnabled) return 'idle';
+    if (!this.circuit.beginPoll()) return 'paused';
     this.running = true;
     const reasons: Record<string, number> = {};
     const skip = (reason: string) => { reasons[reason] = (reasons[reason] || 0) + 1; };
     const pool = this.delivery.createPool((batch, sentAt) => {
       for (const item of batch) this.analytics.track(item, sentAt);
-    });
+    }, result => this.circuit.record(result));
     try {
       const discovered = await this.storage.markets(this.options.thresholds);
       const active = new Set(discovered.map(market => `${market.providerId}:${market.code}`));
@@ -86,6 +90,7 @@ export class PriceAlertWorker {
       let continuations: PriceAlertObservation[] = [];
       // At most two provider requests in flight. Traffic depends only on markets.
       for (let i = 0; i < ids.length; i += this.options.coinGeckoBatchSize * 2) {
+        if (this.circuit.paused) return 'paused';
         const batches = [ids.slice(i, i + this.options.coinGeckoBatchSize),
           ids.slice(i + this.options.coinGeckoBatchSize, i + 2 * this.options.coinGeckoBatchSize)].filter(batch => batch.length);
         const results = await Promise.all(batches.map(async batch => {
@@ -104,7 +109,7 @@ export class PriceAlertWorker {
             if (reason) { skip(reason); continue; }
             if (Math.abs(observation.change24hPct) < market.minThresholdPct) { skip('below_threshold'); continue; }
             const outcome = await this.scan(observation, pool, skip);
-            if (outcome === 'error') return 'error';
+            if (outcome === 'error' || outcome === 'paused') return outcome;
             if (outcome === 'capped') continuations.push(observation);
           }
         }
@@ -115,12 +120,11 @@ export class PriceAlertWorker {
         const next: PriceAlertObservation[] = [];
         for (const observation of continuations) {
           const outcome = await this.scan(observation, pool, skip);
-          if (outcome === 'error') return 'error';
+          if (outcome === 'error' || outcome === 'paused') return outcome;
           if (outcome === 'capped') next.push(observation);
         }
         continuations = next;
       }
-      return 'complete';
     } catch (err) {
       skip('poll_error');
       logger.error('Price alert poll stopped: %o', { message: err?.message });
@@ -132,6 +136,8 @@ export class PriceAlertWorker {
       if (Object.keys(reasons).length) logger.info('Price alert skipped evaluations: %o', reasons);
       this.running = false;
     }
+    // The last request may have opened the circuit during drain.
+    return this.circuit.paused ? 'paused' : 'complete';
   }
 
   private async reserveForDelivery(
@@ -184,6 +190,7 @@ export class PriceAlertWorker {
     try {
       while (reserved < this.maxReservationsPerMarket) {
         const available = await pool.waitForCapacity();
+        if (this.circuit.paused) return 'paused';
         const pageTime = Date.now();
         if (pageTime - observation.observedAt > this.options.maxSourceAgeMs) {
           skip('stale_during_scan');
@@ -209,12 +216,14 @@ export class PriceAlertWorker {
         const reservedBeforeBatch = reserved;
         const reservationLimit = Math.min(this.maxReservationsPerMarket, reserved + available);
         for (const rule of batch) {
+          if (this.circuit.paused) return 'paused';
           const now = Date.now();
           if (now - observation.observedAt > this.options.maxSourceAgeMs) {
             skip('stale_during_scan');
             return 'stale';
           }
           const trigger = await this.reserveForDelivery(rule, bySet.get(rule.alertSetId), observation, now, skip);
+          const probe = trigger && this.circuit.needsProbe;
           if (trigger) {
             pool.enqueue([trigger]);
             reserved++;
@@ -222,6 +231,11 @@ export class PriceAlertWorker {
           nextRule++;
           after = rule._id;
           this.positions.set(key, after);
+          if (probe) {
+            // Wait for the only outstanding request, then refresh preferences and quote age.
+            await pool.drain();
+            break;
+          }
           if (reserved >= reservationLimit) break;
         }
         // Grow through runs of skipped rules, then return to the available slot count.

@@ -3,6 +3,7 @@ import logger from '../logger';
 import { normalizeBrazeDeviceId } from '../model/pricealert';
 import type { PriceAlertBrazeTarget, PriceAlertOptions } from './config';
 import type { PriceAlertObservation, PriceAlertRule } from '../model/pricealert';
+import type { IncomingHttpHeaders } from 'http';
 
 export interface PriceAlertTrigger {
   rule: PriceAlertRule;
@@ -45,7 +46,15 @@ export function priceAlertMessage({ rule, observation, brazeDeviceId }: PriceAle
   };
 }
 
+export interface BrazePushOutcome {
+  accepted: boolean;
+  status?: number;
+  networkError: boolean;
+  headers?: IncomingHttpHeaders;
+}
+
 type OnAccepted = (batch: PriceAlertTrigger[], sentAt: number) => void;
+type OnOutcome = (outcome: BrazePushOutcome) => void;
 
 // One sequential producer per poll. Count recipients for backpressure and requests for concurrency.
 export class PriceAlertDeliveryPool {
@@ -116,10 +125,10 @@ export class PriceAlertDelivery {
 
   constructor(private options: PriceAlertOptions, private braze: PriceAlertBrazeTarget) {}
 
-  createPool(onAccepted?: OnAccepted) {
+  createPool(onAccepted?: OnAccepted, onOutcome?: OnOutcome) {
     return new PriceAlertDeliveryPool(this.options, async batch => {
       const sentAt = Date.now();
-      if (await this.sendBatch(batch, sentAt)) onAccepted?.(batch, sentAt);
+      if (await this.sendBatch(batch, sentAt, onOutcome)) onAccepted?.(batch, sentAt);
     });
   }
 
@@ -134,7 +143,7 @@ export class PriceAlertDelivery {
     await pool.drain();
   }
 
-  private sendBatch(batch: PriceAlertTrigger[], sentAt: number): Promise<boolean> {
+  private sendBatch(batch: PriceAlertTrigger[], sentAt: number, onOutcome?: OnOutcome): Promise<boolean> {
     const messages: any = priceAlertMessage(batch[0], sentAt);
     if (!messages) return Promise.resolve(false);
     if (this.options.appleMessageVariationId) messages.apple_push.message_variation_id = this.options.appleMessageVariationId;
@@ -148,6 +157,7 @@ export class PriceAlertDelivery {
         const data = responseBody ?? response?.body;
         const status = response?.statusCode;
         const accepted = !err && status >= 200 && status < 300 && data?.message === 'success';
+        onOutcome?.({ accepted, status, networkError: !!err, headers: response?.headers });
         logger.info('Price alert Braze outcome: %o', {
           outcome: err ? 'unknown' : accepted ? 'accepted' : 'rejected',
           status, recipients: batch.length, dispatchId: data?.dispatch_id,

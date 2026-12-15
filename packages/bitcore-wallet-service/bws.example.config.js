@@ -130,6 +130,8 @@ module.exports = {
     coinGeckoBatchSize: 100, // maximum 515
     brazeTimeoutMs: 10000,
     brazeConcurrency: 4, // simultaneous push requests per worker
+    brazeFailureThreshold: 5, // consecutive network or server failures before pausing
+    brazeRecoveryDelayMs: 60000, // minimum wait before trying one eligible alert
     maxReservationsPerMarket: 48, // successful reservations per market/currency turn
     maxOutstandingDeliveries: 48, // queued and in-flight recipients across all markets
     maxEnabledRules: 20,
