@@ -1846,6 +1846,66 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       return sinon.spy(global, 'setTimeout');
     };
 
+    for (const [recoveryMs, expectedDelay] of [[2000, 60_000], [60_000, 60_000], [125_000, 121_000]]) {
+      it(`preserves database backoff when a ${recoveryMs}ms Braze pause starts during drain`, async () => {
+        for (const id of ['a', 'b', 'c']) { await register(id); await rule(id); }
+        const timer = useTimerClock();
+        const opts = priceAlertOptions({ pollIntervalMs: 60_000, brazeRecoveryDelayMs: recoveryMs });
+        const sender = new PriceAlertDelivery(opts, braze);
+        const http = sinon.stub();
+        http.onThirdCall().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
+        sender.request = http as unknown as typeof sender.request;
+        const original = db.reserve.bind(db);
+        const reserve = sinon.stub(db, 'reserve').callsFake(original);
+        const draining = new Promise<void>(ready => {
+          reserve.onThirdCall().callsFake(async () => {
+            setImmediate(ready);
+            throw new Error('reservation failed');
+          });
+        });
+        const w = new PriceAlertWorker(db, provider, sender, opts);
+        const poll = sinon.spy(w, 'poll');
+        try {
+          w.start();
+          await draining;
+          expect(http.callCount).to.equal(2);
+          http.firstCall.args[1](null, { statusCode: 429 });
+          clock.tick(4000);
+          http.secondCall.args[1](null, { statusCode: 201 }, { message: 'success' });
+          expect(await poll.firstCall.returnValue).to.equal('error');
+          expect(timer.lastCall.args[1]).to.equal(expectedDelay);
+          clock.tick(expectedDelay - 1);
+          expect(poll.callCount).to.equal(1);
+          clock.tick(1);
+          expect(await poll.secondCall.returnValue).to.equal('complete');
+          expect(http.callCount).to.equal(3);
+        } finally { w.stop(); }
+      });
+    }
+
+    for (const [retry, delay] of [
+      ['0', 60_000], [undefined, 1_800_000], ['invalid', 1_800_000], ['  ', 1_800_000], ['-1', 1_800_000]
+    ] as const) {
+      it(`uses the correct Braze retry delay for X-RateLimit-Retry-After ${JSON.stringify(retry)}`, async () => {
+        await register(); await rule();
+        const timer = useTimerClock();
+        const opts = priceAlertOptions({ pollIntervalMs: 120_000 });
+        const sender = new PriceAlertDelivery(opts, braze);
+        const headers = {
+          'x-ratelimit-reset': String(now / 1000 + 1800),
+          ...(retry !== undefined && { 'x-ratelimit-retry-after': retry })
+        };
+        sender.request = sinon.stub().callsArgWith(1, null, { statusCode: 429, headers }) as unknown as typeof sender.request;
+        const w = new PriceAlertWorker(db, provider, sender, opts);
+        const poll = sinon.spy(w, 'poll');
+        try {
+          w.start();
+          expect(await poll.firstCall.returnValue).to.equal('paused');
+          expect(timer.lastCall.args[1]).to.equal(delay);
+        } finally { w.stop(); }
+      });
+    }
+
     it('schedules a single recovery poll at the Braze retry deadline and then resumes normal cadence', async () => {
       await register(); await rule();
       await register('second'); await rule('second');

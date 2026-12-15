@@ -3,19 +3,22 @@ import { MAX_TIMER_MS } from './config';
 import type { PriceAlertOptions } from './config';
 import type { BrazePushOutcome } from './delivery';
 
-function milliseconds(seconds: unknown): number {
+function milliseconds(seconds: unknown): number | undefined {
+  if (typeof seconds !== 'number' && (typeof seconds !== 'string' || !/^\d+(?:\.\d+)?$/.test(seconds.trim()))) return;
   const ms = Number(seconds) * 1000;
-  return Number.isSafeInteger(ms) && ms > 0 ? ms : 0;
+  return Number.isSafeInteger(ms) && ms >= 0 ? ms : undefined;
 }
 
 function retryDelay({ status, headers = {} }: BrazePushOutcome, now: number): number {
   const retry = headers['retry-after'];
   const standard = typeof retry === 'string' && /^[a-z]/i.test(retry)
     ? Date.parse(retry) - now : milliseconds(retry);
-  // Braze's reset is an absolute Unix timestamp, and is present even on healthy requests.
-  const rateLimit = status === 429
-    ? milliseconds(headers['x-ratelimit-retry-after']) || milliseconds(headers['x-ratelimit-reset']) - now
-    : 0;
+  let rateLimit = 0;
+  if (status === 429) {
+    // A valid retry delay, including zero, takes precedence over the absolute reset time.
+    const resetAt = milliseconds(headers['x-ratelimit-reset']) ?? 0;
+    rateLimit = milliseconds(headers['x-ratelimit-retry-after']) ?? resetAt - now;
+  }
   return Math.max(0, standard || 0, rateLimit);
 }
 

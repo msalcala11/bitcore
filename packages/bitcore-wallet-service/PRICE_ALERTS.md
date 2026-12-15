@@ -223,8 +223,9 @@ to `maxOutstandingDeliveries` recipients per worker on cooldown without a confir
 Polls run one at a time. A database error stops new reservations. On both success and error the worker
 finishes all acknowledged delivery attempts before flushing analytics and ending the poll.
 The next poll starts `pollIntervalMs` after the previous start, or immediately after a successful overrun.
-After a database error or an empty poll the worker waits a full interval from the end. A CoinGecko 429 or
-timeout skips the affected price batch. Braze outcomes are logged as accepted, rejected or unknown. An accepted
+After a database error or an empty poll the worker waits a full interval from the end. If a Braze pause
+overlaps a database error, the next poll waits for both delays to expire. A CoinGecko 429 or timeout
+skips the affected price batch. Braze outcomes are logged as accepted, rejected or unknown. An accepted
 response can include a dispatch ID and a count of nonfatal diagnostics.
 
 ### Braze outages
@@ -236,8 +237,9 @@ Analytics requests and wallet notifications are independent.
 
 While paused, the worker finishes deliveries already reserved and keeps their 24-hour cooldowns.
 Unreserved rules remain eligible. The worker waits at least 60 seconds by default, honoring longer
-`Retry-After` delays. For HTTP 429 it also honors Braze's `X-RateLimit-Retry-After` in seconds or,
-if absent, `X-RateLimit-Reset` in Unix seconds.
+`Retry-After` delays. For HTTP 429 it honors Braze's `X-RateLimit-Retry-After` in seconds, including
+zero. Only a missing or invalid value falls back to `X-RateLimit-Reset` in Unix seconds.
+The configured minimum wait still applies.
 
 The worker fetches fresh prices and uses the next qualifying alert as a single recovery probe.
 It waits for Braze to accept that request before resuming normal delivery. A failed probe starts

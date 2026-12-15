@@ -55,10 +55,14 @@ export class PriceAlertWorker {
     const tick = async () => {
       const startedAt = Date.now();
       const outcome = await this.poll();
-      const delay = outcome === 'complete'
+      let delay = outcome === 'complete'
         ? Math.max(0, startedAt + this.options.pollIntervalMs - Date.now())
         : this.options.pollIntervalMs;
-      if (!this.stopped) this.timer = setTimeout(tick, this.circuit.paused ? this.circuit.delayMs : delay);
+      // A Braze pause can start while the worker drains sends after a database error.
+      if (this.circuit.paused) {
+        delay = outcome === 'error' ? Math.max(delay, this.circuit.delayMs) : this.circuit.delayMs;
+      }
+      if (!this.stopped) this.timer = setTimeout(tick, delay);
     };
     void tick();
   }
