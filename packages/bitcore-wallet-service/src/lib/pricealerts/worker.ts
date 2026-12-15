@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 import logger from '../logger';
-import { normalizeBrazeDeviceId, priceAlertSetForOwner } from '../model/pricealert';
+import { isValidBrazeExternalUserId, normalizeBrazeDeviceId, priceAlertSetForOwner } from '../model/pricealert';
 import { PriceAlertAnalytics } from './analytics';
 import { BrazeCircuitBreaker } from './brazeCircuitBreaker';
 import type { PriceAlertOptions } from './config';
@@ -148,7 +148,7 @@ export class PriceAlertWorker {
     rule: PriceAlertRule, registration: PriceAlertRegistration | undefined, observation: PriceAlertObservation,
     now: number, skip: (reason: string) => void
   ): Promise<PriceAlertTrigger | undefined> {
-    if (!registration || registration.alertSetId !== rule.alertSetId) {
+    if (!registration || registration.alertSetId !== rule.alertSetId || !isValidBrazeExternalUserId(registration.externalUserId)) {
       skip('unregistered');
       return;
     }

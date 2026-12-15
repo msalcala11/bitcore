@@ -1,3 +1,5 @@
+export const MAX_BRAZE_BATCH_SIZE = 50;
+
 export const PRICE_ALERT_DEFAULTS = {
   enabled: true,
   workerEnabled: true,
@@ -6,10 +8,12 @@ export const PRICE_ALERT_DEFAULTS = {
   coinGeckoBatchSize: 100,
   brazeTimeoutMs: 10000,
   brazeConcurrency: 4,
+  brazeBatchSize: MAX_BRAZE_BATCH_SIZE,
+  brazeBatchWaitMs: 1000,
   brazeFailureThreshold: 5,
   brazeRecoveryDelayMs: 60000,
   maxReservationsPerMarket: 48,
-  maxOutstandingDeliveries: 48,
+  maxOutstandingDeliveries: 200,
   maxEnabledRules: 20,
   // Remove 0.1 after internal push testing.
   thresholds: [0.1, 5, 10, 15, 20],
@@ -108,13 +112,15 @@ export function priceAlertOptions(opts: Partial<PriceAlertOptions> = {}): PriceA
     if (typeof result[key] !== 'boolean') throw new Error(`priceAlertsOpts.${key} must be boolean`);
   }
   for (const key of ['pollIntervalMs', 'maxSourceAgeMs', 'coinGeckoBatchSize', 'brazeTimeoutMs', 'brazeConcurrency',
-    'brazeFailureThreshold', 'brazeRecoveryDelayMs', 'maxReservationsPerMarket', 'maxOutstandingDeliveries', 'maxEnabledRules']) {
+    'brazeBatchSize', 'brazeBatchWaitMs', 'brazeFailureThreshold', 'brazeRecoveryDelayMs',
+    'maxReservationsPerMarket', 'maxOutstandingDeliveries', 'maxEnabledRules']) {
     if (!Number.isSafeInteger(result[key]) || result[key] <= 0) {
       throw new Error(`priceAlertsOpts.${key} must be a positive integer`);
     }
   }
   if (result.coinGeckoBatchSize > 515) throw new Error('priceAlertsOpts.coinGeckoBatchSize must be <= 515');
-  for (const key of ['pollIntervalMs', 'brazeTimeoutMs', 'brazeRecoveryDelayMs'] as const) {
+  if (result.brazeBatchSize > MAX_BRAZE_BATCH_SIZE) throw new Error(`priceAlertsOpts.brazeBatchSize must be <= ${MAX_BRAZE_BATCH_SIZE}`);
+  for (const key of ['pollIntervalMs', 'brazeTimeoutMs', 'brazeBatchWaitMs', 'brazeRecoveryDelayMs'] as const) {
     if (result[key] > MAX_TIMER_MS) throw new Error(`priceAlertsOpts.${key} must be <= ${MAX_TIMER_MS}`);
   }
   return result;

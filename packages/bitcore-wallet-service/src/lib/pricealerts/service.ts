@@ -2,7 +2,7 @@ import { CoinGeckoService, canonicalCoinGeckoAsset } from '../../externalservice
 import { Constants } from '../common/constants';
 import { Defaults } from '../common/defaults';
 import { ClientError } from '../errors/clienterror';
-import { normalizeBrazeDeviceId } from '../model/pricealert';
+import { isValidBrazeExternalUserId, normalizeBrazeDeviceId } from '../model/pricealert';
 import type { PriceAlertOptions } from './config';
 import type { PriceAlertStorage } from './storage';
 import type { PriceAlertRegistration, PriceAlertRule, ResolvedPriceAlertAsset } from '../model/pricealert';
@@ -55,8 +55,7 @@ export class PriceAlertService {
       if (!brazeDeviceId) throw new ClientError('BADREQUEST', 'brazeDeviceId must be a device UUID or null');
       body = { ...body, brazeDeviceId };
     }
-    if ('externalUserId' in body && (typeof body.externalUserId !== 'string' ||
-        !body.externalUserId.trim() || body.externalUserId.length > 256 || [...body.externalUserId].some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127))) {
+    if ('externalUserId' in body && !isValidBrazeExternalUserId(body.externalUserId)) {
       throw new ClientError('BADREQUEST', 'externalUserId must be a nonempty string of at most 256 characters');
     }
     for (const field of ['priceAlertsEnabled', 'pushEnabled']) {

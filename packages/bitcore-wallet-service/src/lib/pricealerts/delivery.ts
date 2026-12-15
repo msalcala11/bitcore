@@ -1,6 +1,8 @@
+import { createHash } from 'crypto';
 import request from 'request';
 import logger from '../logger';
-import { normalizeBrazeDeviceId } from '../model/pricealert';
+import { isValidBrazeExternalUserId, normalizeBrazeDeviceId } from '../model/pricealert';
+import { MAX_BRAZE_BATCH_SIZE } from './config';
 import type { PriceAlertBrazeTarget, PriceAlertOptions } from './config';
 import type { PriceAlertObservation, PriceAlertRule } from '../model/pricealert';
 import type { IncomingHttpHeaders } from 'http';
@@ -12,31 +14,48 @@ export interface PriceAlertTrigger {
   brazeDeviceId: string;
 }
 
-export function priceAlertMessage({ rule, observation, brazeDeviceId }: PriceAlertTrigger, sentAt: number) {
-  const deviceId = normalizeBrazeDeviceId(brazeDeviceId);
-  if (!deviceId) return;
-  // Braze evaluates the body for each eligible device, including devices with no known ID.
-  const guard = '{% assign price_alert_device = {{targeted_device.${id}}} | downcase %}' +
-    `{% if price_alert_device != '${deviceId}' %}{% abort_message('Price alert device mismatch') %}{% endif %}`;
+// All fields shared by the push text, deep link and metadata, except the actual send time.
+function messageData({ rule, observation }: PriceAlertTrigger) {
   // Provider metadata is text. Never allow it to introduce additional Liquid tags.
   const name = rule.name.replace(/{(?=[{%])/g, '');
   const symbol = rule.symbol.replace(/{(?=[{%])/g, '');
-  const title = `Price Alert: ${name}`;
-  const body = `${guard}${name} has moved ${rule.thresholdPct}%. View the latest price.`;
   const routing = {
     currencyAbbreviation: rule.coin || symbol.toLowerCase(),
     ...(rule.chain ? { chain: rule.chain, tokenAddress: rule.tokenAddress } : {})
   };
-  const extra = {
+  return {
     notification_type: 'price_alert', assetKey: rule.assetKey, ...routing,
     name, symbol, thresholdPct: rule.thresholdPct,
     change24hPct: observation.change24hPct, direction: observation.change24hPct < 0 ? 'down' : 'up',
     code: rule.code, price: observation.price, observedAt: observation.observedAt,
-    sentAt, observationId: observation.id
+    observationId: observation.id
   };
+}
+
+export function priceAlertMessage(input: PriceAlertTrigger | PriceAlertTrigger[], sentAt: number) {
+  const batch = Array.isArray(input) ? input : [input];
+  if (!batch.length || batch.length > MAX_BRAZE_BATCH_SIZE) return;
+  const pairs: string[] = [];
+  for (const { externalUserId, brazeDeviceId } of batch) {
+    const device = normalizeBrazeDeviceId(brazeDeviceId);
+    if (!device || !isValidBrazeExternalUserId(externalUserId)) return;
+    // The profile is case sensitive. The suffix is always a fixed-width, lowercase UUID.
+    pairs.push(createHash('sha256').update(externalUserId + ':' + device).digest('hex'));
+  }
+  // Braze renders once per eligible device. Only exact profile/device pairs may pass.
+  const guard = '{% assign alert_user = {{${user_id}}} %}' +
+    '{% assign alert_device = {{targeted_device.${id}}} | downcase %}' +
+    "{% assign alert_pair = alert_user | append: ':' | append: alert_device | sha2 %}" +
+    `{% assign alert_targets = '${pairs.join(',')}' | split: ',' %}` +
+    "{% unless alert_targets contains alert_pair %}{% abort_message('Price alert destination mismatch') %}{% endunless %}";
+  const extra = { ...messageData(batch[0]), sentAt };
+  const title = `Price Alert: ${extra.name}`;
+  const body = `${guard}${extra.name} has moved ${extra.thresholdPct}%. View the latest price.`;
   // The app's link handler receives the URI independently of Braze's extra object.
   const query = new URLSearchParams({
-    ...routing, notification_type: extra.notification_type, code: rule.code,
+    currencyAbbreviation: extra.currencyAbbreviation,
+    ...(extra.chain ? { chain: extra.chain, tokenAddress: extra.tokenAddress } : {}),
+    notification_type: extra.notification_type, code: extra.code,
     thresholdPct: String(extra.thresholdPct), direction: extra.direction, sentAt: String(extra.sentAt)
   });
   const custom_uri = `bitpay://exchange-rate?${query.toString()}`;
@@ -59,6 +78,8 @@ type OnOutcome = (outcome: BrazePushOutcome) => void;
 // One sequential producer per poll. Count recipients for backpressure and requests for concurrency.
 export class PriceAlertDeliveryPool {
   private readonly pending = new Map<string, PriceAlertTrigger[]>();
+  private readonly ready: PriceAlertTrigger[][] = [];
+  private flushTimer?: NodeJS.Timeout;
   private outstanding = 0;
   private activeRequests = 0;
   private wake?: () => void;
@@ -75,6 +96,7 @@ export class PriceAlertDeliveryPool {
   }
 
   drain() {
+    this.flush();
     return this.waitBelow(1);
   }
 
@@ -83,23 +105,36 @@ export class PriceAlertDeliveryPool {
       throw new Error('Price alert delivery capacity exceeded');
     }
     for (const item of reservations) {
-      // Only identical guards may share a request. Never combine device IDs into an allowlist.
-      const message = priceAlertMessage(item, 0);
-      if (!message) continue;
-      const key = JSON.stringify(message);
+      if (!normalizeBrazeDeviceId(item.brazeDeviceId) || !isValidBrazeExternalUserId(item.externalUserId)) continue;
+      const key = JSON.stringify(messageData(item));
       const group = this.pending.get(key) || [];
       group.push(item);
-      this.pending.set(key, group);
+      if (group.length === this.options.brazeBatchSize) {
+        this.pending.delete(key);
+        this.ready.push(group);
+      } else {
+        this.pending.set(key, group);
+      }
       this.outstanding++;
     }
+    // Never wait for more recipients when the producer is out of slots.
+    if (!this.pending.size || this.outstanding === this.options.maxOutstandingDeliveries) return this.flush();
+    // One deadline for all partial groups. Later arrivals cannot postpone it.
+    this.flushTimer ??= setTimeout(() => this.flush(), this.options.brazeBatchWaitMs);
+    this.pump();
+  }
+
+  private flush() {
+    clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+    for (const group of this.pending.values()) this.ready.push(group);
+    this.pending.clear();
     this.pump();
   }
 
   private pump() {
-    while (this.activeRequests < this.options.brazeConcurrency && this.pending.size) {
-      const [key, group] = this.pending.entries().next().value;
-      const batch = group.splice(0, 50);
-      if (!group.length) this.pending.delete(key);
+    while (this.activeRequests < this.options.brazeConcurrency && this.ready.length) {
+      const batch = this.ready.shift();
       this.activeRequests++;
       void this.run(batch);
     }
@@ -144,12 +179,12 @@ export class PriceAlertDelivery {
   }
 
   private sendBatch(batch: PriceAlertTrigger[], sentAt: number, onOutcome?: OnOutcome): Promise<boolean> {
-    const messages: any = priceAlertMessage(batch[0], sentAt);
+    const messages: any = priceAlertMessage(batch, sentAt);
     if (!messages) return Promise.resolve(false);
     if (this.options.appleMessageVariationId) messages.apple_push.message_variation_id = this.options.appleMessageVariationId;
     if (this.options.androidMessageVariationId) messages.android_push.message_variation_id = this.options.androidMessageVariationId;
     const body = {
-      external_user_ids: batch.map(item => item.externalUserId), messages,
+      external_user_ids: [...new Set(batch.map(item => item.externalUserId))], messages,
       ...(this.options.campaignId ? { campaign_id: this.options.campaignId } : {})
     };
     return new Promise(resolve => {
@@ -162,7 +197,7 @@ export class PriceAlertDelivery {
           outcome: err ? 'unknown' : accepted ? 'accepted' : 'rejected',
           status, recipients: batch.length, dispatchId: data?.dispatch_id,
           errorCount: Array.isArray(data?.errors) ? data.errors.length : 0,
-          // Provider diagnostics can echo the Liquid template, including its device ID.
+          // Provider diagnostics can echo the template and destination hashes.
           error: err?.code
         });
         resolve(accepted);

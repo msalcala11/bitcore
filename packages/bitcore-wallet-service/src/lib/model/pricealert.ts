@@ -17,7 +17,12 @@ export interface ResolvedPriceAlertAsset extends PriceAlertAsset {
   symbol: string;
 }
 
-// Braze uses a UUID (including iOS IDFV). Only a validated UUID may enter Liquid.
+export function isValidBrazeExternalUserId(value: unknown): value is string {
+  return typeof value === 'string' && value.length <= 256 && !!value.trim() &&
+    ![...value].some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
+}
+
+// Braze uses a UUID (including iOS IDFV). Normalize it before reserving or hashing a destination.
 export function normalizeBrazeDeviceId(value: unknown): string | null {
   if (typeof value !== 'string' || value === '00000000-0000-0000-0000-000000000000') return null;
   return /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : null;

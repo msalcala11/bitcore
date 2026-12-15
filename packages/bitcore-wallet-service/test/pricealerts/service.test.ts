@@ -31,6 +31,7 @@ import testConfig from '../test-config';
 
 setDefaultResultOrder('ipv4first');
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest();
+const pairHash = (user: string, deviceId: string) => hash(user + ':' + deviceId.toLowerCase()).toString('hex');
 const key = hash('bws-price-alerts-test-vector-1 (throwaway)');
 const secondKey = hash('independent app identity');
 const publicKey = (privateKey = key) => Buffer.from(secp256k1.publicKeyCreate(privateKey)).toString('hex');
@@ -115,7 +116,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     sent = [];
     delivery = {
       send: sinon.stub().callsFake(async items => { sent.push(...items); }),
-      createPool: () => new PriceAlertDeliveryPool(options(), delivery.send)
+      // The storage tests observe the exact reservation order, one recipient at a time.
+      createPool: () => new PriceAlertDeliveryPool(priceAlertOptions({ brazeBatchSize: 1 }), delivery.send)
     };
   });
   afterEach(() => {
@@ -863,7 +865,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     expect(markets.called).to.equal(false); expect(prices.called).to.equal(false); expect(sent.length).to.equal(0);
   });
 
-  it('keeps rules without a valid device eligible until the app supplies one', async () => {
+  it('keeps rules eligible until the app supplies a valid profile and device', async () => {
     const preferences = { externalUserId: 'braze-profile', priceAlertsEnabled: true, pushEnabled: true };
     await service.register(owner(), preferences);
     await service.save(owner(), { coin: 'btc' }, { thresholdPct: 5, code: 'USD' });
@@ -872,10 +874,12 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     await worker().poll();
     await service.register(owner(), { brazeDeviceId: null });
     await worker().poll();
+    await db.saveRegistration(owner(), { externalUserId: '   ', brazeDeviceId: device });
+    await worker().poll();
     expect(sent).to.be.empty;
     expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(undefined);
     expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES).countDocuments({})).to.equal(0);
-    await service.register(owner(), { brazeDeviceId: device });
+    await service.register(owner(), { ...preferences, brazeDeviceId: device });
     await worker().poll();
     expect(sent.map(item => item.brazeDeviceId)).to.deep.equal([device]);
   });
@@ -910,7 +914,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     for (const [i, target] of [device, otherDevice].entries()) {
       const { external_user_ids, messages } = push.getCall(i).args[0].body;
       expect(external_user_ids).to.deep.equal([registerBody.externalUserId]);
-      expect(messages.apple_push.alert.body).to.contain(target);
+      expect(messages.apple_push.alert.body).to.contain(pairHash(registerBody.externalUserId, target));
+      expect(messages.apple_push.alert.body).not.to.contain(pairHash(registerBody.externalUserId, i ? device : otherDevice));
       expect(messages.android_push.alert).to.equal(messages.apple_push.alert.body);
       expect(messages.android_push.extra.thresholdPct).to.equal(i ? 20 : 5);
     }
@@ -1088,9 +1093,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     const sender = new PriceAlertDelivery(opts, braze);
     const push = sinon.stub();
     push.onFirstCall().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
-    push.onSecondCall().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
-    push.onThirdCall().callsArgWith(1, null, { statusCode: 400 }, { message: 'rejected' });
-    push.onCall(3).callsArgWith(1, new Error('timeout'));
+    push.onSecondCall().callsArgWith(1, null, { statusCode: 400 }, { message: 'rejected' });
+    push.onThirdCall().callsArgWith(1, new Error('timeout'));
     sender.request = push as unknown as typeof sender.request;
     const w = new PriceAlertWorker(db, provider, sender, opts, analytics);
     await register('a'); await rule('a');
@@ -1100,7 +1104,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       await register(id); await rule(id);
       expect(await w.poll()).to.equal('complete');
     }
-    expect(push.callCount).to.equal(4);
+    expect(push.callCount).to.equal(3);
+    expect(push.firstCall.args[0].body.external_user_ids.slice().sort()).to.deep.equal(['profile-a', 'profile-b']);
     expect(track.callCount).to.equal(1);
     const events = track.firstCall.args[0].body.events;
     expect(events.map(e => e.external_id).sort()).to.deep.equal(['profile-a', 'profile-b']);
@@ -1193,7 +1198,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     // Hold the actual sender's HTTP callbacks. A destination claim resolves before the
     // next event-loop turn, so the worker has enqueued it when the test resumes.
     function holdPushes(overrides = {}) {
-      const opts = priceAlertOptions(overrides);
+      // Default to individual callbacks for tests that release one delivery slot at a time.
+      const opts = priceAlertOptions({ brazeBatchSize: 1, ...overrides });
       const sender = new PriceAlertDelivery(opts, braze);
       const pending: Array<(statusCode?: number, headers?: Record<string, string>) => void> = [];
       let hold = true;
@@ -1223,6 +1229,108 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       const w = new PriceAlertWorker(db, provider, sender, opts, analytics);
       return { w, http, claims, pending, afterClaim, releaseAll, track, flush };
     }
+
+    describe('batched device delivery', () => {
+      it('fills four 50-pair requests across market turns and preserves per-device cooldowns and analytics', async () => {
+        await seed([205]);
+        const { w, http, claims, pending, afterClaim, releaseAll, track, flush } = holdPushes({
+          brazeBatchSize: options().brazeBatchSize, brazeBatchWaitMs: 60_000
+        });
+        const full = afterClaim(200);
+        const polling = w.poll();
+        try {
+          await full;
+          expect(http.callCount).to.equal(4);
+          expect(pending).to.have.length(4);
+          expect(claims.callCount).to.equal(200);
+          expect(track.called).to.equal(false);
+          expect(flush.called).to.equal(false);
+        } finally {
+          releaseAll();
+          await polling;
+        }
+        expect(await polling).to.equal('complete');
+        const requests = http.getCalls().map(call => call.args[0].body);
+        expect(requests.map(req => req.external_user_ids.length)).to.deep.equal([50, 50, 50, 50, 5]);
+        for (const { messages, external_user_ids } of requests) {
+          const targets = external_user_ids.map(user => pairHash(user, deviceFor(Number(user.slice('profile-'.length)))));
+          expect(messages.apple_push.alert.body.match(/[a-f0-9]{64}/g)).to.deep.equal(targets);
+          expect(messages.android_push.alert).to.equal(messages.apple_push.alert.body);
+        }
+        expect(new Set(requests.flatMap(req => req.external_user_ids)).size).to.equal(205);
+        expect(track.callCount).to.equal(205);
+        expect(flush.calledOnce && flush.calledAfter(track)).to.equal(true);
+        expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES).countDocuments({})).to.equal(205);
+        await w.poll();
+        expect(http.callCount).to.equal(5);
+        expect(claims.callCount).to.equal(205);
+      });
+
+      it('targets both eligible devices of a shared profile and suppresses a duplicate app registration', async () => {
+        for (const [id, brazeDeviceId] of [['one', device], ['two', otherDevice], ['duplicate', device]]) {
+          await register(id, { ...registerBody, brazeDeviceId });
+          await rule(id);
+        }
+        const { w, http, track, releaseAll } = holdPushes({ brazeBatchSize: 50 });
+        releaseAll();
+        expect(await w.poll()).to.equal('complete');
+        expect(http.callCount).to.equal(1);
+        const { messages, external_user_ids } = http.firstCall.args[0].body;
+        expect(external_user_ids).to.deep.equal([registerBody.externalUserId]);
+        expect(messages.android_push.alert.match(/[a-f0-9]{64}/g)).to.have.members(
+          [device, otherDevice].map(id => pairHash(registerBody.externalUserId, id)));
+        const events = track.getCalls();
+        expect(events.map(call => call.args[0].rule.alertSetId)).to.have.members(['one', 'two', 'duplicate']);
+        const accepted = events.filter(call => !call.args[2]);
+        expect(accepted).to.have.length(2);
+        expect(accepted.map(call => call.args[0].rule.alertSetId)).to.include('two');
+        expect(events.filter(call => call.args[2] === 'rate_limit')).to.have.length(1);
+      });
+
+      it('counts failed requests, probes with exactly one device and resumes batching after acceptance', async () => {
+        await seed([25]);
+        const { w, http, track, claims, afterClaim, releaseAll } = holdPushes({ brazeBatchSize: 3 });
+        for (let i = 0; i < 6; i++) http.onCall(i).callsArgWith(1, null, { statusCode: 503 });
+        expect(await w.poll()).to.equal('paused');
+        expect(http.callCount).to.equal(5);
+        expect(claims.callCount).to.equal(15);
+        clock.tick(60_000);
+        expect(await w.poll()).to.equal('paused');
+        expect(claims.callCount).to.equal(16);
+        expect(track.called).to.equal(false);
+        clock.tick(60_000);
+        const probe = afterClaim(17);
+        const polling = w.poll();
+        try {
+          await probe;
+          expect(claims.callCount).to.equal(17);
+          expect(http.callCount).to.equal(7);
+          expect(http.lastCall.args[0].body.external_user_ids).to.have.length(1);
+        } finally {
+          releaseAll();
+          await polling;
+        }
+        expect(await polling).to.equal('complete');
+        const profiles = http.getCalls().map(call => call.args[0].body.external_user_ids);
+        expect(profiles.map(ids => ids.length)).to.deep.equal([3, 3, 3, 3, 3, 1, 1, 3, 3, 2]);
+        expect(new Set(profiles.flat()).size).to.equal(25);
+        expect(track.callCount).to.equal(9);
+      });
+
+      it('flushes a partial batch when the next reservation fails', async () => {
+        await seed([50]);
+        const original = db.reserve.bind(db);
+        const reserve = sinon.stub(db, 'reserve').callsFake(original);
+        reserve.onCall(47).rejects(new Error('reservation write failed'));
+        const { w, http, track, claims, releaseAll } = holdPushes({ brazeBatchSize: 50, brazeBatchWaitMs: 60_000 });
+        releaseAll();
+        expect(await w.poll()).to.equal('error');
+        expect(reserve.callCount).to.equal(48);
+        expect(http.callCount).to.equal(1);
+        expect(http.firstCall.args[0].body.external_user_ids).to.deep.equal(claims.getCalls().map(call => call.args[0]));
+        expect(track.callCount).to.equal(47);
+      });
+    });
 
     describe('Braze circuit breaker', () => {
       for (const statusCode of [401, 403, 429]) {
@@ -1634,7 +1742,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       for (const call of http.getCalls()) {
         const { external_user_ids, messages } = call.args[0].body;
         expect(external_user_ids).to.have.length(1);
-        expect(messages.android_push.alert).to.include(deviceFor(Number(external_user_ids[0].slice('profile-'.length))));
+        const user = external_user_ids[0];
+        expect(messages.android_push.alert).to.include(pairHash(user, deviceFor(Number(user.slice('profile-'.length)))));
         expect(messages.apple_push.alert.body).to.equal(messages.android_push.alert);
       }
     });
@@ -1689,7 +1798,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       expect(claims.callCount).to.equal(2);
       expect(http.callCount).to.equal(2);
       expect(http.lastCall.args[0].body.external_user_ids).to.deep.equal(['changed-profile']);
-      expect(http.lastCall.args[0].body.messages.android_push.alert).to.include(otherDevice);
+      expect(http.lastCall.args[0].body.messages.android_push.alert).to.include(pairHash('changed-profile', otherDevice));
       for (const row of rows.slice(1, 3)) {
         expect((await db.getRule(row.alertSetId, row.assetKey)).nextEligibleAt).to.equal(undefined);
       }
@@ -1850,7 +1959,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       it(`preserves database backoff when a ${recoveryMs}ms Braze pause starts during drain`, async () => {
         for (const id of ['a', 'b', 'c']) { await register(id); await rule(id); }
         const timer = useTimerClock();
-        const opts = priceAlertOptions({ pollIntervalMs: 60_000, brazeRecoveryDelayMs: recoveryMs });
+        const opts = priceAlertOptions({ pollIntervalMs: 60_000, brazeRecoveryDelayMs: recoveryMs, brazeBatchSize: 1 });
         const sender = new PriceAlertDelivery(opts, braze);
         const http = sinon.stub();
         http.onThirdCall().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
@@ -1910,7 +2019,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       await register(); await rule();
       await register('second'); await rule('second');
       const timer = useTimerClock();
-      const opts = priceAlertOptions({ pollIntervalMs: 1000 });
+      const opts = priceAlertOptions({ pollIntervalMs: 1000, brazeBatchSize: 1 });
       const sender = new PriceAlertDelivery(opts, braze);
       const http = sinon.stub();
       http.onFirstCall().callsFake((_req, cb) => cb(null, {
@@ -2063,9 +2172,11 @@ describe('Price alert primary reads and configuration', () => {
   });
   it('defaults both switches on and rejects unbounded/invalid numeric settings', () => {
     expect(priceAlertOptions()).to.include({ enabled: true, workerEnabled: true, coinGeckoBatchSize: 100, maxEnabledRules: 20,
-      maxReservationsPerMarket: 48, maxOutstandingDeliveries: 48, brazeConcurrency: 4,
+      maxReservationsPerMarket: 48, maxOutstandingDeliveries: 200, brazeConcurrency: 4,
+      brazeBatchSize: 50, brazeBatchWaitMs: 1000,
       brazeFailureThreshold: 5, brazeRecoveryDelayMs: 60_000 });
     for (const options of [{ coinGeckoBatchSize: 516 }, { maxEnabledRules: 0 }, { brazeConcurrency: NaN }, { pollIntervalMs: -1 },
+      { brazeBatchSize: 0 }, { brazeBatchSize: 51 }, { brazeBatchSize: 2.5 }, { brazeBatchWaitMs: 0 },
       { brazeFailureThreshold: 0 }, { brazeFailureThreshold: 1.5 }, { brazeRecoveryDelayMs: 0 },
       { maxReservationsPerMarket: 0 }, { maxReservationsPerMarket: 2.5 }, { maxOutstandingDeliveries: -1 },
       { maxOutstandingDeliveries: Infinity }, { enabled: 'true' }]) {
@@ -2075,7 +2186,7 @@ describe('Price alert primary reads and configuration', () => {
   });
   it('enforces the Node timer range only on options used as timer delays', () => {
     const max = 2_147_483_647;
-    for (const key of ['pollIntervalMs', 'brazeTimeoutMs', 'brazeRecoveryDelayMs'] as const) {
+    for (const key of ['pollIntervalMs', 'brazeTimeoutMs', 'brazeBatchWaitMs', 'brazeRecoveryDelayMs'] as const) {
       expect(priceAlertOptions({ [key]: max })[key]).to.equal(max);
       for (const delay of [max + 1, 30 * 24 * 3600 * 1000]) {
         expect(() => priceAlertOptions({ [key]: delay })).to.throw(key);

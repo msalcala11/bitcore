@@ -1,3 +1,4 @@
+import { createHash } from 'crypto';
 import { createServer } from 'http';
 import type { AddressInfo } from 'net';
 import { expect } from 'chai';
@@ -151,6 +152,11 @@ describe('Price alert Braze delivery', () => {
   const rule: any = { assetKey: `token:eth:${address}`, ...token, name: 'A & B', symbol: 'A+B', code: 'COP', thresholdPct: 5 };
   const observation = { id: 'observation', providerId: 'token', code: 'COP', price: 4000, change24hPct: -6.12345, observedAt: now };
   const trigger = { rule, observation, externalUserId: 'recipient', brazeDeviceId };
+  const pairHash = (user: string, device: string) => createHash('sha256').update(user + ':' + device.toLowerCase()).digest('hex');
+  const pairList = (body: string) => body.match(/[a-f0-9]{64}/g) || [];
+  const targeted = (i: number) => ({
+    ...trigger, externalUserId: 'Recipient-' + i, brazeDeviceId: 'DA85E543-CFC3-4ABE-A118-' + String(i).padStart(12, '0')
+  });
   let log;
   beforeEach(() => { log = sinon.stub(logger, 'info'); });
   afterEach(() => sinon.restore());
@@ -194,15 +200,55 @@ describe('Price alert Braze delivery', () => {
     expect(http.callCount).to.equal(4);
     expect(http.getCalls().every(call => call.args[0].headers.Authorization === 'Bearer track-key')).to.equal(true);
   });
+  it('batches 121 distinct profiles and devices into 50, 50 and 21 exact destination pairs', async () => {
+    const sender = new PriceAlertDelivery(priceAlertOptions(), braze);
+    const http = sinon.stub().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
+    sender.request = http as unknown as typeof sender.request;
+    const recipients = Array.from({ length: 121 }, (_, i) => targeted(i));
+    const accepted = sinon.spy();
+    await sender.send(recipients, accepted);
+    expect(http.getCalls().map(call => call.args[0].body.external_user_ids.length)).to.deep.equal([50, 50, 21]);
+    expect(accepted.getCalls().flatMap(call => call.args[0])).to.deep.equal(recipients);
+    for (const [i, call] of http.getCalls().entries()) {
+      const batch = recipients.slice(i * 50, (i + 1) * 50);
+      const { external_user_ids, messages } = call.args[0].body;
+      expect(external_user_ids).to.deep.equal(batch.map(item => item.externalUserId));
+      expect(pairList(messages.apple_push.alert.body)).to.deep.equal(batch.map(item => pairHash(item.externalUserId, item.brazeDeviceId)));
+      expect(messages.android_push.alert).to.equal(messages.apple_push.alert.body);
+      expect(JSON.stringify(messages)).not.to.match(/Recipient-|da85e543/i);
+    }
+  });
+
+  it('keeps the user ID case-sensitive and excludes swapped profiles and devices', async () => {
+    const a = { ...targeted(1), externalUserId: "Case:É,'{% abort_message('bad') %}" };
+    const b = { ...targeted(2), externalUserId: a.externalUserId.toLowerCase() };
+    const sender = new PriceAlertDelivery(priceAlertOptions(), braze);
+    const http = sinon.stub().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
+    sender.request = http as unknown as typeof sender.request;
+    await sender.send([a, b]);
+    expect(http.callCount).to.equal(1);
+    const { messages } = http.firstCall.args[0].body;
+    const hashes = pairList(messages.apple_push.alert.body);
+    expect(hashes).to.deep.equal([pairHash(a.externalUserId, a.brazeDeviceId), pairHash(b.externalUserId, b.brazeDeviceId)]);
+    expect(hashes).not.to.include(pairHash(a.externalUserId, b.brazeDeviceId));
+    expect(hashes).not.to.include(pairHash(b.externalUserId, a.brazeDeviceId));
+    expect(JSON.stringify(messages)).not.to.match(/case:|da85e543|abort_message\('bad'\)/i);
+  });
+
   it('guards both platforms with the same Liquid and keeps the device out of metadata and links', () => {
     const message = priceAlertMessage(trigger, now + 10);
-    const guard = '{% assign price_alert_device = {{targeted_device.${id}}} | downcase %}' +
-      `{% if price_alert_device != '${brazeDeviceId}' %}{% abort_message('Price alert device mismatch') %}{% endif %}`;
+    const hash = pairHash(trigger.externalUserId, brazeDeviceId);
+    const guard = '{% assign alert_user = {{${user_id}}} %}' +
+      '{% assign alert_device = {{targeted_device.${id}}} | downcase %}' +
+      "{% assign alert_pair = alert_user | append: ':' | append: alert_device | sha2 %}" +
+      `{% assign alert_targets = '${hash}' | split: ',' %}` +
+      "{% unless alert_targets contains alert_pair %}{% abort_message('Price alert destination mismatch') %}{% endunless %}";
     expect(message.apple_push.alert).to.deep.equal({ title: 'Price Alert: A & B', body: guard + 'A & B has moved 5%. View the latest price.' });
     expect(message.android_push.alert).to.equal(message.apple_push.alert.body);
     expect(message.android_push.extra).to.deep.equal(message.apple_push.extra);
-    expect(JSON.stringify(message.apple_push.extra)).not.to.contain(brazeDeviceId);
-    expect(message.apple_push.custom_uri).not.to.contain(brazeDeviceId);
+    expect(JSON.stringify(message)).not.to.contain(brazeDeviceId);
+    expect(JSON.stringify(message.apple_push.extra)).not.to.contain(hash);
+    expect(message.apple_push.custom_uri).not.to.contain(hash);
     expect(message.apple_push.extra).to.include({ thresholdPct: 5, change24hPct: -6.12345, direction: 'down', code: 'COP',
       observedAt: now, sentAt: now + 10, observationId: 'observation', notification_type: 'price_alert' });
     const link = new URL(message.apple_push.custom_uri);
@@ -221,27 +267,68 @@ describe('Price alert Braze delivery', () => {
     const message = priceAlertMessage({ ...trigger, rule: injected }, now);
     expect(JSON.stringify(message)).not.to.contain(injected.name);
     expect(JSON.stringify(message)).not.to.contain(injected.symbol);
-    expect(message.android_push.alert).to.contain(brazeDeviceId);
+    expect(pairList(message.android_push.alert)).to.deep.equal([pairHash(trigger.externalUserId, brazeDeviceId)]);
   });
-  it('separates two devices of the same profile and never sends an unguarded fallback', async () => {
+  it('addresses one profile once for two matching devices and omits invalid destinations', async () => {
     const otherDevice = '3473d5ee-b69f-45c8-905c-b33397b3958e';
     const sender = new PriceAlertDelivery(priceAlertOptions(), braze);
     const http = sinon.stub().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
     sender.request = http as unknown as typeof sender.request;
     const accepted = sinon.spy();
-    await sender.send([trigger, { ...trigger, brazeDeviceId: otherDevice }, { ...trigger, brazeDeviceId: undefined },
-      { ...trigger, brazeDeviceId: "' %}{% endif %}" }], accepted);
-    expect(http.callCount).to.equal(2);
-    expect(accepted.callCount).to.equal(2);
-    for (const [i, id] of [brazeDeviceId, otherDevice].entries()) {
-      const { external_user_ids, messages } = http.getCall(i).args[0].body;
-      expect(external_user_ids).to.deep.equal([trigger.externalUserId]);
-      expect(messages.apple_push.alert.body).to.contain(id);
-      expect(messages.android_push.alert).to.equal(messages.apple_push.alert.body);
-      expect(JSON.stringify(messages)).not.to.contain(i ? brazeDeviceId : otherDevice);
-      expect(accepted.getCall(i).args[0].map(item => item.brazeDeviceId)).to.deep.equal([id]);
+    const invalid = [{ ...trigger, externalUserId: ' ' }, { ...trigger, brazeDeviceId: undefined },
+      { ...trigger, brazeDeviceId: "' %}{% endif %}" }];
+    await sender.send(invalid, accepted);
+    expect(http.called).to.equal(false);
+    const second = { ...trigger, brazeDeviceId: otherDevice };
+    await sender.send([trigger, ...invalid, second], accepted);
+    expect(http.callCount).to.equal(1);
+    expect(accepted.callCount).to.equal(1);
+    const { external_user_ids, messages } = http.firstCall.args[0].body;
+    expect(external_user_ids).to.deep.equal([trigger.externalUserId]);
+    const hashes = [brazeDeviceId, otherDevice].map(id => pairHash(trigger.externalUserId, id));
+    expect(pairList(messages.apple_push.alert.body)).to.deep.equal(hashes);
+    expect(messages.android_push.alert).to.equal(messages.apple_push.alert.body);
+    expect(accepted.firstCall.args[0]).to.deep.equal([trigger, second]);
+    const logs = JSON.stringify(log.getCalls().map(call => call.args));
+    for (const value of [brazeDeviceId, otherDevice, ...hashes]) expect(logs).not.to.contain(value);
+  });
+  it('keeps different payloads separate even when the visible ticker is shared', async () => {
+    const sender = new PriceAlertDelivery(priceAlertOptions(), braze);
+    const http = sinon.stub().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
+    sender.request = http as unknown as typeof sender.request;
+    const variants = [trigger, { ...trigger, rule: { ...rule, thresholdPct: 10 } },
+      { ...trigger, rule: { ...rule, code: 'USD' } }, { ...trigger, rule: { ...rule, chain: 'matic', assetKey: 'token:matic:' + address } },
+      { ...trigger, observation: { ...observation, id: 'different' } }, { ...trigger, observation: { ...observation, change24hPct: 6 } }];
+    await sender.send(variants);
+    expect(http.callCount).to.equal(variants.length);
+    for (const [i, item] of variants.entries()) {
+      const messages = http.getCall(i).args[0].body.messages;
+      expect(messages).to.deep.equal(priceAlertMessage(item, messages.apple_push.extra.sentAt));
     }
-    expect(JSON.stringify(log.getCalls().map(call => call.args))).not.to.contain(brazeDeviceId);
+  });
+  it('flushes sparse groups on one deadline and cancels the timer when the poll drains', async () => {
+    const clock = sinon.useFakeTimers({ now, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const sender = new PriceAlertDelivery(priceAlertOptions({ brazeBatchWaitMs: 500 }), braze);
+      const http = sinon.stub().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
+      sender.request = http as unknown as typeof sender.request;
+      const pool = sender.createPool();
+      pool.enqueue([targeted(1)]);
+      clock.tick(499);
+      pool.enqueue([targeted(2)]);
+      expect(http.called).to.equal(false);
+      clock.tick(1);
+      expect(http.callCount).to.equal(1);
+      const body = http.firstCall.args[0].body;
+      expect(body.external_user_ids).to.deep.equal(['Recipient-1', 'Recipient-2']);
+      expect(body.messages.apple_push.extra.sentAt).to.equal(now + 500);
+      expect(new URL(body.messages.apple_push.custom_uri).searchParams.get('sentAt')).to.equal(String(now + 500));
+      pool.enqueue([targeted(3)]);
+      await pool.drain();
+      expect(http.callCount).to.equal(2);
+      clock.tick(500);
+      expect(http.callCount).to.equal(2);
+    } finally { clock.restore(); }
   });
   it('groups identical guarded messages into <=50 recipients with bounded concurrency and reporting IDs', async () => {
     const settings = priceAlertOptions({
@@ -266,34 +353,34 @@ describe('Price alert Braze delivery', () => {
     expect(max).to.equal(2);
     expect(log.firstCall.args[1]).to.include({ outcome: 'accepted', dispatchId: 'dispatch' });
   });
-  it('batches matching guards in the backlog and counts recipients until their request finishes', async () => {
-    const opts = priceAlertOptions({ brazeConcurrency: 1, maxOutstandingDeliveries: 4 });
+  it('flushes partial batches at capacity and counts all recipients until their request finishes', async () => {
+    const opts = priceAlertOptions({ brazeConcurrency: 1, maxOutstandingDeliveries: 5, brazeBatchSize: 2 });
     const sender = new PriceAlertDelivery(opts, braze);
     const http = sinon.stub();
     sender.request = http as unknown as typeof sender.request;
     const accepted = sinon.spy();
     const pool = sender.createPool(accepted);
-    const otherDevice = '3473d5ee-b69f-45c8-905c-b33397b3958e';
-    pool.enqueue([trigger]);
-    pool.enqueue([{ ...trigger, externalUserId: 'a' }]);
-    pool.enqueue([{ ...trigger, externalUserId: 'b', brazeDeviceId: otherDevice }]);
-    pool.enqueue([{ ...trigger, externalUserId: 'c' }]);
+    pool.enqueue([targeted(1)]);
+    expect(http.called).to.equal(false);
+    pool.enqueue([targeted(2)]);
+    expect(http.callCount).to.equal(1);
+    pool.enqueue([{ ...targeted(3), rule: { ...rule, thresholdPct: 20 } }]);
+    pool.enqueue([targeted(4), targeted(5)]);
     expect(http.callCount).to.equal(1);
     const available = pool.waitForCapacity();
     http.firstCall.args[1](new Error('timeout'));
-    expect(await available).to.equal(1);
-    expect(http.secondCall.args[0].body.external_user_ids).to.deep.equal(['a', 'c']);
-    expect(http.secondCall.args[0].body.messages.android_push.alert).not.to.contain(otherDevice);
+    expect(await available).to.equal(2);
+    expect(http.secondCall.args[0].body.external_user_ids).to.deep.equal(['Recipient-4', 'Recipient-5']);
     http.secondCall.args[1](null, { statusCode: 201 }, { message: 'success' });
     await new Promise(resolve => setImmediate(resolve));
-    expect(await pool.waitForCapacity()).to.equal(3);
-    expect(http.thirdCall.args[0].body.external_user_ids).to.deep.equal(['b']);
-    expect(http.thirdCall.args[0].body.messages.android_push.alert).to.contain(otherDevice);
+    expect(await pool.waitForCapacity()).to.equal(4);
+    expect(http.thirdCall.args[0].body.external_user_ids).to.deep.equal(['Recipient-3']);
+    expect(http.thirdCall.args[0].body.messages.android_push.extra.thresholdPct).to.equal(20);
     http.thirdCall.args[1](null, { statusCode: 400 }, { message: 'rejected' });
     await pool.drain();
-    expect(await pool.waitForCapacity()).to.equal(4);
+    expect(await pool.waitForCapacity()).to.equal(5);
     expect(accepted.callCount).to.equal(1);
-    expect(accepted.firstCall.args[0].map(item => item.externalUserId)).to.deep.equal(['a', 'c']);
+    expect(accepted.firstCall.args[0]).to.deep.equal([targeted(4), targeted(5)]);
   });
   it('logs accepted, rejected and unknown outcomes and never retries', async () => {
     for (const [err, response, body, outcome] of [[null, { statusCode: 200 }, { message: 'success' }, 'accepted'],

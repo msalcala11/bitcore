@@ -73,13 +73,17 @@ globally. Restrict origin access and have ingress set authoritative forwarding h
 
 ### Device delivery
 
-BWS addresses `/messages/send` to the external user ID. The iOS and Android push bodies use
-[Braze's targeted device ID](https://www.braze.com/docs/user_guide/messaging/design_and_edit/personalize/liquid/supported_personalization_tags#targeted-device-information)
-to compare each eligible device with the registration. Liquid calls
-[`abort_message`](https://www.braze.com/docs/user_guide/messaging/design_and_edit/personalize/liquid/aborting_messages)
-for any mismatch, including a missing ID. BWS never falls back to a profile-wide or most-recent-device push.
-Only identical templates can share a request, so distinct devices normally require separate API calls.
-The device ID stays out of notification metadata, deep links and analytics.
+BWS batches up to 50 eligible profile/device pairs per [`/messages/send` request](https://www.braze.com/docs/api/endpoints/messaging/send_messages/post_send_messages/).
+Only alerts with identical text, asset links and event metadata share a batch. The worker lists each
+external user ID once in `external_user_ids`, even if several devices on that profile qualify.
+
+The iOS and Android push bodies contain a list of SHA-256 hashes. Each input is the exact, case-sensitive
+external user ID, a colon and the lowercase device UUID, encoded as UTF-8. For each device, Liquid uses
+the [user and targeted device IDs](https://www.braze.com/docs/user_guide/messaging/design_and_edit/personalize/liquid/supported_personalization_tags)
+and the [`sha2` filter](https://www.braze.com/docs/user_guide/messaging/design_and_edit/personalize/liquid/advanced_filters)
+to compute the same hash. Liquid calls [`abort_message`](https://www.braze.com/docs/user_guide/messaging/design_and_edit/personalize/liquid/aborting_messages)
+unless that exact pair appears in the list. A device that matches only another profile's entry cannot
+receive the push. The worker keeps raw IDs out of the template and keeps hashes out of metadata, links and analytics.
 
 Apple and Android show the configured threshold in the notification text. Their `extra` fields include
 `notification_type=price_alert`, `assetKey`, `currencyAbbreviation`, token `chain` and `tokenAddress` when
@@ -140,7 +144,7 @@ policy, CoinGecko Demo keys, account sync and orphan cleanup are deferred.
 omit the entire `priceAlertsOpts` block. Explicit values in deployment config take precedence at startup.
 For embedded deployments, `ExpressApp.start()` overrides `enabled`, `maxEnabledRules` and `thresholds`
 individually when supplied in `opts.priceAlertsOpts`. Omitted settings retain their configured values.
-[Configuration defaults](bws.example.config.js#L124-L142)
+[Configuration defaults](bws.example.config.js#L124-L144)
 
 The default thresholds are `[0.1, 5, 10, 15, 20]` during internal push testing. Any signed app
 identity can save a 0.1% alert. The standard app choices remain 5%, 10%, 15% and 20%.
@@ -191,17 +195,23 @@ startup. [Index definitions](src/lib/pricealerts/storage.ts#L63-L70)
 
 ### Polling behavior
 
-The worker scans one market and fiat currency at a time. It starts delivering as soon as a reservation
-succeeds. All markets in a poll share one delivery pool. The following `priceAlertsOpts` settings
-accept positive integers and apply independently to each worker.
+The worker scans one market and fiat currency at a time. All markets in a poll share one delivery pool.
+The following `priceAlertsOpts` settings accept positive integers and apply independently to each worker.
 
 | Setting | Default | What it limits |
 | --- | ---: | --- |
 | `maxReservationsPerMarket` | 48 | Successful reservations per market and currency before giving other pairs a turn. Skipped rules do not count. |
-| `maxOutstandingDeliveries` | 48 | Total recipients waiting or in flight across all markets. This includes every recipient in a batch. |
+| `maxOutstandingDeliveries` | 200 | Total reserved device alerts being collected, queued or sent across all markets. |
 | `brazeConcurrency` | 4 | Simultaneous Braze push requests. Each completed request frees a slot immediately. |
+| `brazeBatchSize` | 50 | Maximum matching device alerts per request (1–50). Use 1 to send individually. |
+| `brazeBatchWaitMs` | 1000 | Maximum time to collect partial batches before queuing them for delivery. |
 | `brazeFailureThreshold` | 5 | Consecutive network errors, timeouts or HTTP 5xx responses that pause new reservations. |
 | `brazeRecoveryDelayMs` | 60000 | Minimum wait before testing recovery with one eligible alert. |
+
+Full batches enter the send queue immediately. The first pending alert starts a shared timer.
+The worker queues partial batches when the timer fires, the outstanding limit is reached or the poll
+ends, including on errors. Batches can span market turns. An explicit outstanding limit below 50
+also limits batch size. Smaller limits reduce the number of cooldowns exposed to a crash or outage.
 
 The worker rotates the first market before each poll. Every qualifying pair gets a turn before
 capped pairs resume in order, using the same quote for all turns in that poll. The worker buffers
@@ -233,6 +243,7 @@ response can include a dispatch ID and a count of nonfatal diagnostics.
 Each worker tracks failures of `/messages/send` across polls and markets. HTTP 401, 403 or 429
 pauses reservations immediately. Network errors, timeouts (including HTTP 408) and HTTP 5xx responses
 pause reservations after five consecutive failures by default. Other responses reset that count.
+Each failed batch counts as one failed request. All reserved devices in it retain their cooldowns.
 Analytics requests and wallet notifications are independent.
 
 While paused, the worker finishes deliveries already reserved and keeps their 24-hour cooldowns.
@@ -241,8 +252,8 @@ Unreserved rules remain eligible. The worker waits at least 60 seconds by defaul
 zero. Only a missing or invalid value falls back to `X-RateLimit-Reset` in Unix seconds.
 The configured minimum wait still applies.
 
-The worker fetches fresh prices and uses the next qualifying alert as a single recovery probe.
-It waits for Braze to accept that request before resuming normal delivery. A failed probe starts
+The worker fetches fresh prices and immediately sends the next qualifying alert alone as a recovery probe.
+It waits for Braze to accept that request before resuming batching. A failed probe starts
 another pause. Failed sends are never retried. Restarting a worker clears its in-memory circuit breaker.
 
 ## Development checks
@@ -258,6 +269,10 @@ asset to repeat the test during the normal 24-hour cooldown.
 Set a 5% alert on one and a 20% alert on the other. A 6% change should reach only the first device.
 Check a second asset with both thresholds met, then verify one push on each device and the correct
 asset link on tap. Pause alerts on one device and verify the other can still receive a fresh alert.
+
+Also test two profiles with two devices each. Set the same alert on one device per profile before
+the same poll. Confirm one request covers both profiles, only the two selected devices receive the
+message and neither displays Liquid or hashes. Repeat with both devices on one profile eligible.
 
 For a provider-only smoke check, leave the worker stopped and open `node` in the compiled BWS package.
 This checks BTC, ETH and USDC in USD and COP for a positive price, numeric 24-hour change and a source
