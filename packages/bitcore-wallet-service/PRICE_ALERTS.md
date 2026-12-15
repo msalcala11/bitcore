@@ -210,8 +210,10 @@ The following `priceAlertsOpts` settings accept positive integers and apply inde
 
 Full batches enter the send queue immediately. The first pending alert starts a shared timer.
 The worker queues partial batches when the timer fires, the outstanding limit is reached or the poll
-ends, including on errors. Batches can span market turns. An explicit outstanding limit below 50
-also limits batch size. Smaller limits reduce the number of cooldowns exposed to a crash or outage.
+ends, including on errors. A queued batch can still accept matching alerts until it fills or starts
+sending. Adding recipients preserves its queue position and the original timer deadline.
+Batches can span market turns. An outstanding limit below the configured batch size also limits
+batch size. Smaller limits reduce the number of cooldowns exposed to a crash or outage.
 
 The worker rotates the first market before each poll. Every qualifying pair gets a turn before
 capped pairs resume in order, using the same quote for all turns in that poll. The worker buffers

@@ -382,6 +382,117 @@ describe('Price alert Braze delivery', () => {
     expect(accepted.callCount).to.equal(1);
     expect(accepted.firstCall.args[0]).to.deep.equal([targeted(4), targeted(5)]);
   });
+  describe('queued batches', () => {
+    const alert = (id: number, thresholdPct = 5) => ({ ...targeted(id), rule: { ...rule, thresholdPct } });
+    const setup = (brazeBatchSize: number, maxOutstandingDeliveries = 10) => {
+      const opts = priceAlertOptions({ brazeConcurrency: 1, brazeBatchWaitMs: 500, brazeBatchSize, maxOutstandingDeliveries });
+      const sender = new PriceAlertDelivery(opts, braze);
+      const http = sinon.stub();
+      sender.request = http as unknown as typeof sender.request;
+      const accepted = sinon.spy();
+      const pool = sender.createPool(accepted);
+      const finish = async (index: number) => {
+        http.getCall(index).args[1](null, { statusCode: 201 }, { message: 'success' });
+        await new Promise(resolve => setImmediate(resolve));
+      };
+      const recipients = () => http.getCalls().map(call => call.args[0].body.external_user_ids);
+      return { pool, finish, recipients, accepted, http };
+    };
+    let clock: sinon.SinonFakeTimers;
+    beforeEach(() => { clock = sinon.useFakeTimers({ now, toFake: ['Date', 'setTimeout', 'clearTimeout'] }); });
+    afterEach(() => clock.restore());
+
+    it('grows queued groups as staggered completions free one slot at a time', async () => {
+      const { pool, finish, recipients, http } = setup(3, 4);
+      pool.enqueue([alert(1), alert(2, 10), alert(3, 15), alert(4, 20)]);
+      const available = pool.waitForCapacity();
+      await finish(0);
+      expect(await available).to.equal(1);
+      pool.enqueue([alert(5, 15)]);
+      await finish(1);
+      expect(await pool.waitForCapacity()).to.equal(1);
+      pool.enqueue([alert(6, 20)]);
+      await finish(2);
+      expect(recipients()).to.deep.equal([
+        ['Recipient-1'], ['Recipient-2'], ['Recipient-3', 'Recipient-5'], ['Recipient-4', 'Recipient-6']
+      ]);
+      const body = http.thirdCall.args[0].body.messages.apple_push.alert.body;
+      expect(pairList(body)).to.deep.equal([3, 5].map(i => pairHash(targeted(i).externalUserId, targeted(i).brazeDeviceId)));
+      await finish(3);
+      expect(await pool.waitForCapacity()).to.equal(4);
+    });
+
+    it('keeps a newer group fillable when the older full group with the same key starts sending', async () => {
+      const { pool, finish, recipients } = setup(2);
+      pool.enqueue([alert(1, 10), alert(2, 10)]);
+      pool.enqueue([alert(3)]);
+      clock.tick(500);
+      pool.enqueue([alert(4), alert(5)]);
+      clock.tick(500);
+      await finish(0);
+      pool.enqueue([alert(6)]);
+      await finish(1);
+      expect(recipients()).to.deep.equal([
+        ['Recipient-1', 'Recipient-2'], ['Recipient-3', 'Recipient-4'], ['Recipient-5', 'Recipient-6']
+      ]);
+      await finish(2);
+      expect(await pool.waitForCapacity()).to.equal(10);
+    });
+
+    it('never adds recipients to a request in flight or its acceptance callback', async () => {
+      const { pool, finish, accepted, recipients } = setup(5);
+      pool.enqueue([alert(1)]);
+      clock.tick(500);
+      pool.enqueue([alert(2)]);
+      clock.tick(500);
+      await finish(0);
+      expect(accepted.firstCall.args[0]).to.deep.equal([alert(1)]);
+      expect(await pool.waitForCapacity()).to.equal(9);
+      expect(recipients()).to.deep.equal([['Recipient-1'], ['Recipient-2']]);
+      await finish(1);
+      expect(accepted.secondCall.args[0]).to.deep.equal([alert(2)]);
+    });
+
+    it('preserves queue order and the pending deadline when a queued group fills', async () => {
+      const { pool, finish, recipients } = setup(2);
+      pool.enqueue([alert(1), alert(2, 10), alert(3, 15)]);
+      clock.tick(500);
+      pool.enqueue([alert(4, 20)]);
+      clock.tick(499);
+      pool.enqueue([alert(5, 10)]);
+      await finish(0);
+      await finish(1);
+      await finish(2);
+      expect(recipients()).to.deep.equal([['Recipient-1'], ['Recipient-2', 'Recipient-5'], ['Recipient-3']]);
+      clock.tick(1);
+      expect(recipients()[3]).to.deep.equal(['Recipient-4']);
+      await finish(3);
+      expect(await pool.waitForCapacity()).to.equal(10);
+    });
+
+    it('keeps individual delivery when brazeBatchSize is one', async () => {
+      const { pool, finish, recipients } = setup(1);
+      pool.enqueue([alert(1), alert(2), alert(3)]);
+      await finish(0);
+      await finish(1);
+      expect(recipients()).to.deep.equal([['Recipient-1'], ['Recipient-2'], ['Recipient-3']]);
+      await finish(2);
+    });
+
+    it('makes progress below the batch size without a timer or drain', async () => {
+      const { pool, finish, recipients } = setup(50, 2);
+      pool.enqueue([alert(1), alert(2)]);
+      expect(recipients()).to.deep.equal([['Recipient-1', 'Recipient-2']]);
+      const available = pool.waitForCapacity();
+      await finish(0);
+      expect(await available).to.equal(2);
+      pool.enqueue([alert(3), alert(4)]);
+      expect(recipients()[1]).to.deep.equal(['Recipient-3', 'Recipient-4']);
+      await finish(1);
+      expect(await pool.waitForCapacity()).to.equal(2);
+    });
+  });
+
   it('logs accepted, rejected and unknown outcomes and never retries', async () => {
     for (const [err, response, body, outcome] of [[null, { statusCode: 200 }, { message: 'success' }, 'accepted'],
       [null, { statusCode: 400 }, { message: 'bad template: ' + brazeDeviceId, errors: ['invalid'] }, 'rejected'],

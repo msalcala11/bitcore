@@ -75,10 +75,17 @@ export interface BrazePushOutcome {
 type OnAccepted = (batch: PriceAlertTrigger[], sentAt: number) => void;
 type OnOutcome = (outcome: BrazePushOutcome) => void;
 
+interface DeliveryBatch {
+  key: string;
+  recipients: PriceAlertTrigger[];
+}
+
 // One sequential producer per poll. Count recipients for backpressure and requests for concurrency.
 export class PriceAlertDeliveryPool {
-  private readonly pending = new Map<string, PriceAlertTrigger[]>();
-  private readonly ready: PriceAlertTrigger[][] = [];
+  // A partial batch can accept matches both before and after it enters the queue.
+  private readonly fillable = new Map<string, DeliveryBatch>();
+  private readonly pending = new Set<DeliveryBatch>();
+  private readonly ready: DeliveryBatch[] = [];
   private flushTimer?: NodeJS.Timeout;
   private outstanding = 0;
   private activeRequests = 0;
@@ -107,13 +114,17 @@ export class PriceAlertDeliveryPool {
     for (const item of reservations) {
       if (!normalizeBrazeDeviceId(item.brazeDeviceId) || !isValidBrazeExternalUserId(item.externalUserId)) continue;
       const key = JSON.stringify(messageData(item));
-      const group = this.pending.get(key) || [];
-      group.push(item);
-      if (group.length === this.options.brazeBatchSize) {
-        this.pending.delete(key);
-        this.ready.push(group);
-      } else {
-        this.pending.set(key, group);
+      let batch = this.fillable.get(key);
+      if (!batch) {
+        batch = { key, recipients: [] };
+        this.fillable.set(key, batch);
+        this.pending.add(batch);
+      }
+      batch.recipients.push(item);
+      if (batch.recipients.length === this.options.brazeBatchSize) {
+        this.stopFilling(batch);
+        // Already queued batches retain their position.
+        if (this.pending.delete(batch)) this.ready.push(batch);
       }
       this.outstanding++;
     }
@@ -124,10 +135,15 @@ export class PriceAlertDeliveryPool {
     this.pump();
   }
 
+  private stopFilling(batch: DeliveryBatch) {
+    // A full batch may have a newer partial batch with the same key.
+    if (this.fillable.get(batch.key) === batch) this.fillable.delete(batch.key);
+  }
+
   private flush() {
     clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
-    for (const group of this.pending.values()) this.ready.push(group);
+    for (const batch of this.pending) this.ready.push(batch);
     this.pending.clear();
     this.pump();
   }
@@ -135,8 +151,9 @@ export class PriceAlertDeliveryPool {
   private pump() {
     while (this.activeRequests < this.options.brazeConcurrency && this.ready.length) {
       const batch = this.ready.shift();
+      this.stopFilling(batch);
       this.activeRequests++;
-      void this.run(batch);
+      void this.run(batch.recipients);
     }
   }
 
