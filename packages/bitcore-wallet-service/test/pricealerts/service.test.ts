@@ -1459,7 +1459,21 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         expect(claims.callCount).to.equal(6);
       });
 
-      it('resets consecutive failures after success or a recipient error', async () => {
+      for (const statusCode of [400, 404, 200]) {
+        it(`pauses after five HTTP ${statusCode} batches without a success acknowledgment`, async () => {
+          await seed([12]);
+          const { w, http, claims, track } = holdPushes({ brazeBatchSize: 2, maxOutstandingDeliveries: 2 });
+          http.callsFake((_req, cb) => cb(null, { statusCode }, { message: 'rejected' }));
+          expect(await w.poll()).to.equal('paused');
+          expect(http.callCount).to.equal(5);
+          expect(claims.callCount).to.equal(10);
+          expect(track.called).to.equal(false);
+          expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES)
+            .countDocuments({ nextEligibleAt: 0 })).to.equal(2);
+        });
+      }
+
+      it('resets consecutive failures on acceptance, including success with nonfatal errors', async () => {
         await seed([4]);
         const { w, http, claims } = holdPushes({ maxOutstandingDeliveries: 1 });
         http.callsFake((_req, cb) => cb(null, { statusCode: 503 }));
@@ -1467,9 +1481,10 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         expect(claims.callCount).to.equal(4);
         await seed([20]);
         http.onCall(4).callsFake((_req, cb) => cb(null, { statusCode: 201 }, { message: 'success' }));
-        http.onCall(9).callsFake((_req, cb) => cb(null, { statusCode: 400 }));
+        http.onCall(9).callsFake((_req, cb) => cb(null, { statusCode: 201 }, { message: 'success', errors: ['recipient issue'] }));
         http.onCall(10).callsFake((_req, cb) => cb(new Error('timeout')));
         http.onCall(11).throws(new Error('network unavailable'));
+        http.onCall(12).callsFake((_req, cb) => cb(null, { statusCode: 400 }));
         expect(await w.poll()).to.equal('paused');
         expect(claims.callCount).to.equal(15);
         expect(http.callCount).to.equal(15);

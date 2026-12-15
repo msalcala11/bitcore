@@ -226,7 +226,7 @@ The following `priceAlertsOpts` settings accept positive integers and apply inde
 | `brazeConcurrency` | 4 | Simultaneous Braze push requests. Each completed request frees a slot immediately. |
 | `brazeBatchSize` | 50 | Maximum matching device alerts per request (1–50). Use 1 to send individually. |
 | `brazeBatchWaitMs` | 1000 | Maximum time to collect partial batches before queuing them for delivery. |
-| `brazeFailureThreshold` | 5 | Consecutive network errors, timeouts or HTTP 5xx responses that pause new reservations. |
+| `brazeFailureThreshold` | 5 | Consecutive failed push requests before the worker pauses new reservations. |
 | `brazeRecoveryDelayMs` | 60000 | Minimum wait before testing recovery with one eligible alert. |
 
 Full batches enter the send queue immediately. The first pending alert starts a shared timer.
@@ -266,13 +266,18 @@ response can include a dispatch ID and a count of nonfatal diagnostics.
 
 ### Braze outages
 
-Each worker tracks failures of `/messages/send` across polls and markets. HTTP 401, 403 or 429
-pauses reservations immediately. Network errors, timeouts (including HTTP 408) and HTTP 5xx responses
-pause reservations after five consecutive failures by default. Other responses reset that count.
-Each failed batch counts as one failed request. All reserved devices in it retain their cooldowns.
-Analytics requests and wallet notifications are independent.
+Each worker tracks consecutive `/messages/send` failures across polls and markets. HTTP 401, 403
+and 429 pause new reservations immediately. For all other failures, the worker pauses after five
+consecutive failed requests by default.
+
+Braze must return HTTP 2xx with `message: "success"` for a request to count as accepted.
+Acceptance resets the failure count even if Braze reports nonfatal errors. All other outcomes
+count as failures, including HTTP 400, 404 and 5xx responses, timeouts and network errors.
+Each failed batch counts once, regardless of how many devices it targets. Analytics requests
+and wallet notifications are independent.
 
 While paused, the worker finishes deliveries already reserved and keeps their 24-hour cooldowns.
+An accepted request already in flight cannot end the pause.
 Unreserved rules remain eligible. The worker waits at least 60 seconds by default, honoring longer
 `Retry-After` delays. For HTTP 429 it honors Braze's `X-RateLimit-Retry-After` in seconds, including
 zero. Only a missing or invalid value falls back to `X-RateLimit-Reset` in Unix seconds.

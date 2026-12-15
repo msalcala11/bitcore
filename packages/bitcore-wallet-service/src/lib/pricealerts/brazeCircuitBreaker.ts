@@ -44,8 +44,7 @@ export class BrazeCircuitBreaker {
     const { accepted, status, networkError } = outcome;
     const now = Date.now();
     const immediate = status === 401 || status === 403 || status === 429;
-    const transient = networkError || status === 408 || (status >= 500 && status < 600);
-    const failed = immediate || transient || (this.needsProbe && !accepted);
+    const failed = !accepted;
     // Keep the longest deadline in the streak. In-flight responses may extend a pause, never end it.
     if (failed) this.resumeAt = Math.max(this.resumeAt, now + retryDelay(outcome, now));
     if (this.paused) return;
