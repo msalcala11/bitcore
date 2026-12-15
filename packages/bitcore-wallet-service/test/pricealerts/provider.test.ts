@@ -166,7 +166,10 @@ describe('Price alert Braze delivery', () => {
   const brazeDeviceId = 'da85e543-cfc3-4abe-a118-06c389bcca37';
   const braze = validatePriceAlertBrazeSettings({ pushServerUrlBraze: 'https://braze.invalid/', authorizationKeyBraze: 'secret' });
   const tracking = priceAlertAnalyticsTarget({ bwsTrackEventApi: 'https://events.invalid', bwsTrackEventApiKey: 'track-key' });
-  const rule: any = { assetKey: `token:eth:${address}`, ...token, name: 'A & B', symbol: 'A+B', code: 'COP', thresholdPct: 5 };
+  const rule = {
+    _id: 'rule', alertSetId: 'owner', enabled: true, createdAt: now, updatedAt: now, nextEligibleAt: 0,
+    assetKey: `token:eth:${address}`, ...token, providerId: 'token', name: 'A & B', symbol: 'A+B', code: 'COP', thresholdPct: 5
+  };
   const observation = { id: 'observation', providerId: 'token', code: 'COP', price: 4000, change24hPct: -6.12345, observedAt: now };
   const trigger = { rule, observation, externalUserId: 'recipient', brazeDeviceId };
   const pairHash = (user: string, device: string) => createHash('sha256').update(user + ':' + device.toLowerCase()).digest('hex');

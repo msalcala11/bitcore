@@ -15,7 +15,7 @@ export const PRICE_ALERT_COLLECTIONS = {
 export const PRICE_ALERT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 function outsideCooldown(now: number) {
-  return { $or: [{ nextEligibleAt: { $exists: false } }, { nextEligibleAt: { $lte: now } }] };
+  return { nextEligibleAt: { $lte: now } };
 }
 
 // Recheck the same rule and its cooldown at write time for both outcomes.
@@ -113,9 +113,9 @@ export class PriceAlertStorage {
 
   async saveRule(ownerId: string, asset: ResolvedPriceAlertAsset, thresholdPct: number, code: string) {
     const alertSetId = priceAlertSetForOwner(ownerId);
-    // Never replace a document: the cooldown is independent of configuration.
+    // Initialize only on insert so edits and re-enabling preserve the cooldown.
     await this.upsertChanged(this.rules, this.key(alertSetId, asset.assetKey),
-      { ...asset, thresholdPct, code, enabled: true }, { alertSetId });
+      { ...asset, thresholdPct, code, enabled: true }, { alertSetId, nextEligibleAt: 0 });
   }
 
   async disableRule(ownerId: string, assetKey: string) {

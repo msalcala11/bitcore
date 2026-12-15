@@ -108,6 +108,8 @@ Each [event](https://www.braze.com/docs/api/objects_filters/event_object/) uses 
 `external_id`, an ISO 8601 timestamp and `_update_existing_only: true` so analytics cannot create profiles.
 Braze Currents can forward these custom events to downstream analytics. Failed or partially accepted
 batches and queue overflow produce warnings. Tracking runs independently of push delivery, with no retries.
+The worker counts exceptions while recording or flushing events as `analytics_error` and continues
+processing other recipients and scheduling polls. Database errors still trigger the usual backoff.
 
 Each event includes `coin`, `threshold_pct`, `direction`, signed `pct_change` and `suppressed`.
 
@@ -194,6 +196,22 @@ The worker builds separate indexes for listing rules, discovering eligible marke
 rules in ID order before polling. Transient connection
 and index errors, including DNS and write-concern timeouts, retry with backoff from one second to one minute. Permanent errors stop
 startup. [Index definitions](src/lib/pricealerts/storage.ts#L64-L72)
+
+### Upgrading existing rules
+
+Fresh deployments need no migration. New rules start with `nextEligibleAt: 0`. Edits, disabling
+and re-enabling a rule preserve its current deadline.
+
+If an earlier build created rules without `nextEligibleAt`, update all API instances first.
+Before starting the new workers, run this update once in the BWS database. It includes disabled
+rules and preserves existing cooldowns. Rules missing this field are excluded from polling.
+
+```js
+db.price_alert_rules.updateMany(
+  { nextEligibleAt: { $exists: false } },
+  { $set: { nextEligibleAt: 0 } }
+)
+```
 
 ### Polling behavior
 

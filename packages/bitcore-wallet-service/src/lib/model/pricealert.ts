@@ -47,7 +47,7 @@ export interface PriceAlertRule extends ResolvedPriceAlertAsset {
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
-  nextEligibleAt?: number;
+  nextEligibleAt: number;
   lastReservedAt?: number;
   lastSuppressedAt?: number;
   lastObservation?: PriceAlertObservation;

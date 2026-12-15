@@ -266,7 +266,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       prices.resolves(market(6));
       await w.poll();
       expect(sent.map(item => item.rule.alertSetId)).to.deep.equal(['standard']);
-      expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(undefined);
+      expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(0);
       const app = api();
       await call(app, 'put', '/v1/pricealerts/?coin=btc', { thresholdPct: 0.1, code: 'USD' }).expect(400);
       await call(app, 'put', '/v1/pricealerts/?coin=btc', { thresholdPct: 5, code: 'USD' }).expect(200);
@@ -428,12 +428,14 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     await register();
     await service.save(owner(), { coin: 'btc' }, { thresholdPct: 10, code: 'USD' });
     const first = await db.getRule(owner(), asset.assetKey);
+    expect(first.nextEligibleAt).to.equal(0);
     await db.reserve(first, observation(), Date.now());
     clock.tick(1000);
     await service.save(owner(), { coin: 'btc' }, { thresholdPct: 10, code: 'USD' });
     expect((await db.getRule(owner(), asset.assetKey)).updatedAt).to.equal(first.updatedAt);
     await service.disable(owner(), { coin: 'btc' });
     const disabled = await db.getRule(owner(), asset.assetKey);
+    expect(disabled.nextEligibleAt).to.equal(now + PRICE_ALERT_COOLDOWN_MS);
     clock.tick(1000);
     await service.disable(owner(), { coin: 'btc' });
     expect((await db.getRule(owner(), asset.assetKey)).updatedAt).to.equal(disabled.updatedAt);
@@ -461,6 +463,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       clock.tick(1000);
       await service.save(owner(), query, { thresholdPct: 10, code: 'EUR' });
       const edited = await db.getRule(owner(), chosen.assetKey);
+      expect(edited.nextEligibleAt).to.equal(now + PRICE_ALERT_COOLDOWN_MS);
       expect(edited.updatedAt).to.equal(now + 1000);
       expect(edited).to.include({ thresholdPct: 10, code: 'EUR', providerId: chosen.providerId, name: chosen.name, symbol: chosen.symbol });
       clock.tick(1000);
@@ -733,6 +736,26 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     prices.callsFake(async () => market(4.999)); await worker().poll();
     expect(sent.length).to.equal(2);
   });
+  it('requires a numeric deadline and initializes missing deadlines without resetting cooldowns', async () => {
+    const legacy = await rule('legacy');
+    await rule('disabled');
+    await db.disableRule('disabled', asset.assetKey);
+    await db.reserve(await rule('cooling'), observation(), now);
+    const rules = storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES);
+    await rules.updateMany({ alertSetId: { $in: ['legacy', 'disabled'] } }, { $unset: { nextEligibleAt: '' } });
+    expect(await db.markets()).to.deep.equal([]);
+    expect(await db.candidates(observation(), now, undefined, undefined, 10)).to.deep.equal([]);
+    expect(await db.markSuppressed(legacy, now)).to.equal(false);
+    expect(await db.reserve(legacy, observation(), now)).to.equal(false);
+
+    // The one-time upgrade includes disabled rules, which can be re-enabled later.
+    await rules.updateMany({ nextEligibleAt: { $exists: false } }, { $set: { nextEligibleAt: 0 } });
+    expect((await db.getRule('disabled', asset.assetKey)).nextEligibleAt).to.equal(0);
+    expect((await db.getRule('cooling', asset.assetKey)).nextEligibleAt).to.equal(now + PRICE_ALERT_COOLDOWN_MS);
+    expect(await db.markets()).to.deep.equal([{ providerId: 'bitcoin', code: 'USD', minThresholdPct: 5 }]);
+    expect(await db.candidates(observation(), now, undefined, undefined, 10)).to.deep.equal([legacy]);
+  });
+
   it('skips discovery of markets on cooldown until the exact eligibility boundary', async () => {
     await register(); await rule();
     const w = worker();
@@ -798,7 +821,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     await register('paused', { priceAlertsEnabled: false }); await rule('paused');
     await register('ineligible', { pushEnabled: false }); await rule('ineligible'); await rule('missing');
     await worker().poll(); expect(sent.length).to.equal(0);
-    for (const id of ['paused', 'ineligible', 'missing']) expect((await db.getRule(id, asset.assetKey)).nextEligibleAt).to.equal(undefined);
+    for (const id of ['paused', 'ineligible', 'missing']) expect((await db.getRule(id, asset.assetKey)).nextEligibleAt).to.equal(0);
     await register('paused'); await worker().poll(); expect(sent.length).to.equal(1);
   });
   it('honors an edit observed before the conditional reservation', async () => {
@@ -809,7 +832,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       return original(rules);
     });
     await worker().poll(); expect(sent.length).to.equal(0);
-    expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(undefined);
+    expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(0);
   });
   it('stops all further reservations in a poll after a database error', async () => {
     for (let i = 0; i < 4; i++) { await register('owner' + i); await rule('owner' + i); }
@@ -859,7 +882,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     });
     const w = worker(); w.pageSize = 2; w.maxReservationsPerMarket = 1;
     await w.poll(); expect(sent.length).to.equal(0);
-    expect((await db.getRule(sorted[4].alertSetId, asset.assetKey)).nextEligibleAt).to.equal(undefined);
+    expect((await db.getRule(sorted[4].alertSetId, asset.assetKey)).nextEligibleAt).to.equal(0);
     await w.poll(); expect(sent.length).to.equal(1);
     expect(sent[0].rule._id).to.equal(sorted[4]._id);
   });
@@ -909,7 +932,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     await db.saveRegistration(owner(), { externalUserId: '   ', brazeDeviceId: device });
     await worker().poll();
     expect(sent).to.be.empty;
-    expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(undefined);
+    expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(0);
     expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES).countDocuments({})).to.equal(0);
     await service.register(owner(), { ...preferences, brazeDeviceId: device });
     await worker().poll();
@@ -1017,7 +1040,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     });
     const w = worker();
     await w.poll(); expect(sent.length).to.equal(0);
-    expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(undefined);
+    expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(0);
     read.restore(); await db.saveRegistration(owner(), { priceAlertsEnabled: true });
     await w.poll(); expect(sent[0].externalUserId).to.equal('refreshed');
   });
@@ -1164,8 +1187,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     prices.resolves({ bitcoin: { usd: 100, usd_24h_change: null, eur: 90, eur_24h_change: -6, last_updated_at: now / 1000 } });
     await worker().poll();
     expect(sent.map(item => item.rule.code)).to.deep.equal(['EUR']);
-    expect((await db.getRule('USD', asset.assetKey)).nextEligibleAt).to.equal(undefined);
-    expect((await db.getRule('COP', asset.assetKey)).nextEligibleAt).to.equal(undefined);
+    expect((await db.getRule('USD', asset.assetKey)).nextEligibleAt).to.equal(0);
+    expect((await db.getRule('COP', asset.assetKey)).nextEligibleAt).to.equal(0);
     prices.resolves(market()); clock.tick(300001);
     await worker().poll(); expect(sent.length).to.equal(1);
   });
@@ -1180,7 +1203,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     });
     const w = worker(); w.pageSize = 1;
     await w.poll(); expect(sent.length).to.equal(1);
-    expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES).countDocuments({ nextEligibleAt: { $exists: true } })).to.equal(1);
+    expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES).countDocuments({ nextEligibleAt: now + PRICE_ALERT_COOLDOWN_MS })).to.equal(1);
     await w.poll(); expect(sent.length).to.equal(3);
   });
 
@@ -1263,6 +1286,23 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     }
 
     describe('batched device delivery', () => {
+      it('tracks the remaining recipients when the first event in an accepted batch throws', async () => {
+        await seed([3]);
+        const opts = priceAlertOptions({ brazeBatchWaitMs: 60_000 });
+        const sender = new PriceAlertDelivery(opts, braze);
+        const http = sinon.stub().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
+        sender.request = http as unknown as typeof sender.request;
+        const analytics = new PriceAlertAnalytics();
+        const track = sinon.stub(analytics, 'track');
+        track.onFirstCall().throws(new Error('tracking unavailable'));
+        const w = new PriceAlertWorker(db, provider, sender, opts, analytics);
+        expect(await w.poll()).to.equal('complete');
+        expect(http.calledOnce).to.equal(true);
+        expect(track.getCalls().map(call => call.args[0].externalUserId)).to.deep.equal(http.firstCall.args[0].body.external_user_ids);
+        expect(track.callCount).to.equal(3);
+        expect((logger.error as sinon.SinonStub).called).to.equal(false);
+      });
+
       it('fills four 50-pair requests across market turns and preserves per-device cooldowns and analytics', async () => {
         await seed([205]);
         const { w, http, claims, pending, afterClaim, releaseAll, track, flush } = holdPushes({
@@ -1378,7 +1418,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
           expect(http.callCount).to.equal(1);
           expect(track.called).to.equal(false);
           expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES)
-            .countDocuments({ nextEligibleAt: { $exists: false } })).to.equal(11);
+            .countDocuments({ nextEligibleAt: 0 })).to.equal(11);
         });
       }
 
@@ -1509,7 +1549,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         expect(await polling).to.equal('complete');
         expect(http.getCalls().map(call => call.args[0].body.external_user_ids[0]))
           .to.deep.equal(rows.filter((_, i) => i !== 3).map(row => 'profile-' + row.alertSetId));
-        expect((await db.getRule(rows[3].alertSetId, rows[3].assetKey)).nextEligibleAt).to.equal(undefined);
+        expect((await db.getRule(rows[3].alertSetId, rows[3].assetKey)).nextEligibleAt).to.equal(0);
       });
 
       it('rechecks quote age before making more reservations after a successful probe', async () => {
@@ -1605,6 +1645,18 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       expect(prices.callCount).to.equal(1);
     });
 
+    it('reaches the next market when tracking a destination cooldown throws', async () => {
+      await seed([1, 1]);
+      await db.reserveDestination('profile-1', deviceFor(1), 'market000', now);
+      const analytics = new PriceAlertAnalytics();
+      const track = sinon.stub(analytics, 'track').throws(new Error('tracking unavailable'));
+      const w = new PriceAlertWorker(db, provider, delivery, options(), analytics);
+      expect(await w.poll()).to.equal('complete');
+      expect(track.firstCall.args[2]).to.equal('rate_limit');
+      expect(sent.map(item => item.rule.providerId)).to.deep.equal(['market001']);
+      expect((logger.info as sinon.SinonStub).lastCall.args[1]).to.deep.equal({ destination_cooldown: 1, analytics_error: 1 });
+    });
+
     it('continues past a suppression analytics error after a successful database write', async () => {
       await seed([1, 1]);
       await pauseRange(1, 0, 1);
@@ -1663,7 +1715,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         expect(reserve.callCount).to.equal(48);
         expect(claims.callCount).to.equal(48);
         expect(pending).to.have.length(4);
-        expect((await db.getRule(rows[50].alertSetId, rows[50].assetKey)).nextEligibleAt).to.equal(undefined);
+        expect((await db.getRule(rows[50].alertSetId, rows[50].assetKey)).nextEligibleAt).to.equal(0);
         pending.pop()();
         await oneMore;
         expect(candidates.callCount).to.equal(1);
@@ -1888,7 +1940,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       expect(http.lastCall.args[0].body.external_user_ids).to.deep.equal(['changed-profile']);
       expect(http.lastCall.args[0].body.messages.android_push.alert).to.include(pairHash('changed-profile', otherDevice));
       for (const row of rows.slice(1, 3)) {
-        expect((await db.getRule(row.alertSetId, row.assetKey)).nextEligibleAt).to.equal(undefined);
+        expect((await db.getRule(row.alertSetId, row.assetKey)).nextEligibleAt).to.equal(0);
       }
     });
 
@@ -1990,7 +2042,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     const w = worker(); w.pageSize = 2; w.maxReservationsPerMarket = 1;
     await w.poll();
     expect(sent.length).to.equal(0);
-    expect((await db.getRule('eth', eth.assetKey)).nextEligibleAt).to.equal(undefined);
+    expect((await db.getRule('eth', eth.assetKey)).nextEligibleAt).to.equal(0);
     expect(candidates.getCalls().every(call => call.args[0].providerId === 'bitcoin')).to.equal(true);
     await w.poll();
     expect(sent.map(item => item.rule.alertSetId)).to.deep.equal(['eth']);
@@ -2012,7 +2064,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     await w.poll();
     expect(sent.map(item => item.rule._id).slice(0, 2)).to.deep.equal(sorted.slice(0, 2).map(item => item._id));
     expect(sent.length).to.equal(3);
-    for (const item of sorted.slice(2)) expect((await db.getRule(item.alertSetId, asset.assetKey)).nextEligibleAt).to.equal(undefined);
+    for (const item of sorted.slice(2)) expect((await db.getRule(item.alertSetId, asset.assetKey)).nextEligibleAt).to.equal(0);
     candidates.resetHistory();
     await w.poll();
     expect(sent.length).to.equal(6);
@@ -2032,7 +2084,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     (w as any).positions.set('bitcoin:USD', sorted[6]._id);
     expect(await w.poll()).to.equal('complete');
     expect(sent.map(item => item.rule._id)).to.deep.equal([7, 0, 2, 4, 5].map(index => sorted[index]._id));
-    for (const index of [1, 3, 6]) expect((await db.getRule(sorted[index].alertSetId, asset.assetKey)).nextEligibleAt).to.equal(undefined);
+    for (const index of [1, 3, 6]) expect((await db.getRule(sorted[index].alertSetId, asset.assetKey)).nextEligibleAt).to.equal(0);
     expect(prices.callCount).to.equal(1);
   });
 
@@ -2190,7 +2242,31 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       });
     }
 
-    it('stops reservations and backs off after a suppression database failure', async () => {
+    it('delivers a second asset on the next scheduled poll after an analytics flush throws', async () => {
+      await register(); await rule();
+      await rule(owner(), 'USD', 5, { ...asset, assetKey: 'native:eth', coin: 'eth', providerId: 'ethereum' });
+      prices.onFirstCall().resolves({ ...market(), ethereum: market(1).bitcoin });
+      prices.onSecondCall().resolves({ ethereum: market().bitcoin });
+      useTimerClock();
+      const analytics = new PriceAlertAnalytics();
+      const flush = sinon.stub(analytics, 'flush');
+      flush.onFirstCall().throws(new Error('flush unavailable'));
+      const w = new PriceAlertWorker(db, provider, delivery, priceAlertOptions({ pollIntervalMs: 1000 }), analytics);
+      const poll = sinon.spy(w, 'poll');
+      try {
+        w.start();
+        expect(await poll.firstCall.returnValue).to.equal('complete');
+        expect(sent.map(item => item.rule.providerId)).to.deep.equal(['bitcoin']);
+        clock.tick(999);
+        expect(poll.callCount).to.equal(1);
+        clock.tick(1);
+        expect(await poll.secondCall.returnValue).to.equal('complete');
+        expect(sent.map(item => item.rule.providerId)).to.deep.equal(['bitcoin', 'ethereum']);
+        expect(flush.calledTwice).to.equal(true);
+      } finally { w.stop(); }
+    });
+
+    it('stops reservations and backs off after a suppression database failure even when analytics flushing throws', async () => {
       await register('paused', { priceAlertsEnabled: false }); await rule('paused');
       await register('eth'); await rule('eth', 'USD', 5, { ...asset, assetKey: 'native:eth', coin: 'eth', providerId: 'ethereum' });
       prices.callsFake(async () => ({ ...market(), ethereum: market().bitcoin }));
@@ -2200,7 +2276,9 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         clock.tick(500);
         throw new Error('suppression write failed');
       });
-      const w = worker();
+      const analytics = new PriceAlertAnalytics();
+      sinon.stub(analytics, 'flush').throws(new Error('flush unavailable'));
+      const w = new PriceAlertWorker(db, provider, delivery, options(), analytics);
       const poll = sinon.spy(w, 'poll');
       try {
         w.start();

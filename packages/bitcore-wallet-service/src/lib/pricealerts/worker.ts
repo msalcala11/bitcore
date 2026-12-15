@@ -79,6 +79,14 @@ export class PriceAlertWorker {
     clearTimeout(this.timer);
   }
 
+  private tryAnalytics(skip: (reason: string) => void, action: () => void) {
+    try {
+      action();
+    } catch {
+      skip('analytics_error');
+    }
+  }
+
   async poll(): Promise<PollOutcome> {
     if (this.running || !this.options.enabled || !this.options.workerEnabled) return 'idle';
     if (!this.circuit.beginPoll()) return 'paused';
@@ -86,7 +94,7 @@ export class PriceAlertWorker {
     const reasons: Record<string, number> = {};
     const skip = (reason: string) => { reasons[reason] = (reasons[reason] || 0) + 1; };
     const pool = this.delivery.createPool((batch, sentAt) => {
-      for (const item of batch) this.analytics.track(item, sentAt);
+      for (const item of batch) this.tryAnalytics(skip, () => this.analytics.track(item, sentAt));
     }, result => this.circuit.record(result));
     try {
       const discovered = await this.storage.markets(this.options.thresholds);
@@ -145,10 +153,13 @@ export class PriceAlertWorker {
       return 'error';
     } finally {
       // Even on a storage failure, finish acknowledged sends before flushing events or polling again.
-      await pool.drain();
-      this.analytics.flush();
-      if (Object.keys(reasons).length) logger.info('Price alert skipped evaluations: %o', reasons);
-      this.running = false;
+      try {
+        await pool.drain();
+        this.tryAnalytics(skip, () => this.analytics.flush());
+        if (Object.keys(reasons).length) logger.info('Price alert skipped evaluations: %o', reasons);
+      } finally {
+        this.running = false;
+      }
     }
     // The last request may have opened the circuit during drain.
     return this.circuit.paused ? 'paused' : 'complete';
@@ -171,11 +182,8 @@ export class PriceAlertWorker {
     if (!registration.priceAlertsEnabled || !registration.pushEnabled) {
       skip(registration.priceAlertsEnabled ? 'push_ineligible' : 'paused');
       if (await this.storage.markSuppressed(rule, now)) {
-        try {
-          this.analytics.track(trigger, now, registration.priceAlertsEnabled ? 'push_off' : 'price_alerts_off');
-        } catch {
-          skip('analytics_error');
-        }
+        const reason = registration.priceAlertsEnabled ? 'push_off' : 'price_alerts_off';
+        this.tryAnalytics(skip, () => this.analytics.track(trigger, now, reason));
       }
       return;
     }
@@ -185,7 +193,7 @@ export class PriceAlertWorker {
     }
     if (!await this.storage.reserveDestination(registration.externalUserId, brazeDeviceId, rule.assetKey, now)) {
       skip('destination_cooldown');
-      this.analytics.track(trigger, now, 'rate_limit');
+      this.tryAnalytics(skip, () => this.analytics.track(trigger, now, 'rate_limit'));
       return;
     }
     return trigger;
