@@ -66,17 +66,14 @@ describe('Price alert asset resolution and current prices', () => {
       expect(failed).to.equal(true);
     }
   });
-  it('creates a COP rule but fetches the native name using cached USD market stats', async () => {
+  it('creates a COP rule with one cached native metadata lookup and no chart or description requests', async () => {
     get.callsFake((url, _opts, cb) => {
       const parsed = new URL(url);
-      let body;
-      if (parsed.pathname.endsWith('/markets')) {
-        expect(parsed.searchParams.get('vs_currency')).to.equal('usd');
-        body = [{ id: 'bitcoin', name: 'Bitcoin from CoinGecko', symbol: 'btc', current_price: 100 }];
-      } else if (parsed.pathname.endsWith('/market_chart')) {
-        expect(parsed.searchParams.get('vs_currency')).to.equal('usd'); body = { prices: [[now, 100]] };
-      } else body = { description: { en: '' } };
-      cb(null, { statusCode: 200, body });
+      if (!parsed.pathname.endsWith('/markets')) return cb(new Error('History and descriptions unavailable'));
+      cb(null, { statusCode: 200, body: [
+        { id: 'ethereum', name: 'Ethereum', symbol: 'eth' },
+        { id: 'bitcoin', name: 'Bitcoin from CoinGecko', symbol: 'btc', current_price: 100 }
+      ] });
     });
     let saved;
     const storage: any = {
@@ -86,8 +83,28 @@ describe('Price alert asset resolution and current prices', () => {
       saveRule: async (_owner, asset, thresholdPct, code) => { saved = { ...asset, thresholdPct, code }; }
     };
     const result = await new PriceAlertService(storage, cg, priceAlertOptions()).save('owner', { coin: 'btc' }, { thresholdPct: 5, code: 'COP' });
-    expect(result).to.include({ code: 'COP', name: 'Bitcoin from CoinGecko' });
-    expect(cache.checkAndUseGlobalCache.firstCall.args[0]).to.equal('cgMarketStats:usd:bitcoin');
+    expect(result).to.include({ code: 'COP', name: 'Bitcoin from CoinGecko', symbol: 'BTC' });
+    const [url, opts] = get.firstCall.args;
+    expect(new URL(url).searchParams.get('vs_currency')).to.equal('usd');
+    expect(new URL(url).searchParams.get('ids')).to.equal('bitcoin');
+    expect(opts.headers['x-cg-pro-api-key']).to.equal('test-pro-key');
+    const [key, metadata] = cache.storeGlobalCache.firstCall.args;
+    expect(key).to.equal('cgPriceAlertMetadata:bitcoin');
+    expect(metadata).to.deep.equal({ name: 'Bitcoin from CoinGecko', symbol: 'BTC' });
+    cache.checkAndUseGlobalCache.callsFake((requested, _duration, cb) => cb(null, requested === key ? metadata : undefined));
+    expect(await cg.resolvePriceAlertAsset({ coin: 'BTC' })).to.deep.equal({
+      assetKey: 'native:btc', coin: 'btc', providerId: 'bitcoin', ...metadata
+    });
+    expect(get.callCount).to.equal(1);
+  });
+  it('never caches missing or invalid native metadata', async () => {
+    for (const body of [[], [{ id: 'ethereum', name: 'Ethereum', symbol: 'eth' }],
+      [{ id: 'bitcoin', name: ' ', symbol: 'btc' }], [{ id: 'bitcoin', name: 'Bitcoin' }]]) {
+      get.callsFake((_url, _opts, cb) => cb(null, { statusCode: 200, body }));
+      const err = await cg.resolvePriceAlertAsset({ coin: 'btc' }).catch(error => error);
+      expect(err.message).to.equal('CoinGecko asset metadata unavailable');
+    }
+    expect(cache.storeGlobalCache.called).to.equal(false);
   });
   it('requests full precision per-currency changes and seconds with Pro credentials, without cache', async () => {
     const fixture = { 'usd-coin': { cop: 4000, cop_24h_change: -6, last_updated_at: now / 1000 } };

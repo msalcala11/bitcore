@@ -51,9 +51,10 @@ globally. Restrict origin access and have ingress set authoritative forwarding h
 - **Asset.** Use `coin=btc` for a native asset or `chain=eth&tokenAddress=<contract>` for a token.
   Use `coin=arc` for native USDC on Arc. BWS rejects saves using its ERC-20 contract to prevent duplicate alerts.
   The chain and address identify a token. BWS stores one rule per app identity and asset. EVM addresses
-  with or without `0x` resolve to the same lowercase, prefixed address. Solana stays case-sensitive. CoinGecko supplies
-  the name, symbol and market ID at creation. Edits, repeat saves and re-enabling reuse the stored
-  metadata without calling CoinGecko.
+  with or without `0x` resolve to the same lowercase, prefixed address. Solana stays case-sensitive.
+  For new native alerts, BWS caches the CoinGecko name and symbol by market ID for 24 hours.
+  A cache miss requires one `/v3/coins/markets` request. Token alerts use the contract lookup.
+  Edits, repeat saves and re-enabling reuse stored metadata without calling CoinGecko.
 - **Limit.** `priceAlertsOpts.maxEnabledRules` defaults to **20 enabled alerts per app identity**.
   Pausing notifications keeps those slots occupied. Disabling a rule frees a slot. At or above the
   limit, edits and repeated saves still work, but new alerts and re-enables return `PRICE_ALERTS_LIMIT`.
@@ -144,7 +145,7 @@ policy, CoinGecko Demo keys, account sync and orphan cleanup are deferred.
 omit the entire `priceAlertsOpts` block. Explicit values in deployment config take precedence at startup.
 For embedded deployments, `ExpressApp.start()` overrides `enabled`, `maxEnabledRules` and `thresholds`
 individually when supplied in `opts.priceAlertsOpts`. Omitted settings retain their configured values.
-[Configuration defaults](bws.example.config.js#L124-L144)
+[Configuration defaults](bws.example.config.js#L124-L145)
 
 The default thresholds are `[0.1, 5, 10, 15, 20]` during internal push testing. Any signed app
 identity can save a 0.1% alert. The standard app choices remain 5%, 10%, 15% and 20%.
@@ -189,9 +190,10 @@ The worker checks expiry atomically, so it can reuse a record before the TTL ind
 Stop all old workers before rollout because they send to entire profiles. Deploy the API and workers
 before the app. Older API versions reject the new field. Existing registrations resume delivery when
 the app supplies a device ID. Previous profile-wide reservations expire via TTL. Rule cooldowns survive.
-The worker builds indexes for listing rules and scanning markets before polling. Transient connection
+The worker builds separate indexes for listing rules, discovering eligible markets and scanning
+rules in ID order before polling. Transient connection
 and index errors, including DNS and write-concern timeouts, retry with backoff from one second to one minute. Permanent errors stop
-startup. [Index definitions](src/lib/pricealerts/storage.ts#L63-L70)
+startup. [Index definitions](src/lib/pricealerts/storage.ts#L64-L72)
 
 ### Polling behavior
 
@@ -201,6 +203,7 @@ The following `priceAlertsOpts` settings accept positive integers and apply inde
 | Setting | Default | What it limits |
 | --- | ---: | --- |
 | `maxReservationsPerMarket` | 48 | Successful reservations per market and currency before giving other pairs a turn. Skipped rules do not count. |
+| `maxCandidatesPerMarket` | 100 | Rules evaluated per market and currency per turn, including paused and skipped rules. |
 | `maxOutstandingDeliveries` | 200 | Total reserved device alerts being collected, queued or sent across all markets. |
 | `brazeConcurrency` | 4 | Simultaneous Braze push requests. Each completed request frees a slot immediately. |
 | `brazeBatchSize` | 50 | Maximum matching device alerts per request (1–50). Use 1 to send individually. |
@@ -215,10 +218,12 @@ sending. Adding recipients preserves its queue position and the original timer d
 Batches can span market turns. An outstanding limit below the configured batch size also limits
 batch size. Smaller limits reduce the number of cooldowns exposed to a crash or outage.
 
-The worker rotates the first market before each poll. Every qualifying pair gets a turn before
-capped pairs resume in order, using the same quote for all turns in that poll. The worker buffers
-rules only for the current turn. The first read is capped at the smaller of `maxReservationsPerMarket`
-and 100. Buffered rules consume no delivery slots or cooldowns.
+The worker excludes rules on cooldown from market discovery and the minimum threshold calculation.
+If no eligible markets remain, it skips CoinGecko for that poll. A turn ends when either the
+candidate limit or the reservation limit is reached. Every qualifying market and currency gets
+a turn before capped pairs resume using the same quote. The worker rotates the first market
+between polls and visits each candidate at most once per poll. Buffered rules consume no delivery
+slots or cooldowns.
 
 The worker looks up registrations for as many rules as it has free slots. After a batch with no
 reservations, it quadruples the lookup size, up to 100, and allows the next rule read to grow with it.
@@ -232,7 +237,8 @@ If a quote expires, the next poll resumes at the first unprocessed candidate wit
 A movement that reverses between polls can be missed. The queue is in memory. A crash can leave up
 to `maxOutstandingDeliveries` recipients per worker on cooldown without a confirmed send.
 
-Polls run one at a time. A database error stops new reservations. On both success and error the worker
+Polls run one at a time. A database error, including a failed suppression write, stops new reservations.
+Analytics failures alone do not stop the poll. On both success and error the worker
 finishes all acknowledged delivery attempts before flushing analytics and ending the poll.
 The next poll starts `pollIntervalMs` after the previous start, or immediately after a successful overrun.
 After a database error or an empty poll the worker waits a full interval from the end. If a Braze pause

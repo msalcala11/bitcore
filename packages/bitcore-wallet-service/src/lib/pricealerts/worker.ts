@@ -12,6 +12,13 @@ import type { PriceAlertObservation, PriceAlertRegistration, PriceAlertRule } fr
 const FUTURE_TOLERANCE_MS = 30000;
 type ScanOutcome = 'error' | 'stale' | 'capped' | 'complete' | 'paused';
 type PollOutcome = 'error' | 'idle' | 'complete' | 'paused';
+interface MarketScan {
+  key: string;
+  observation: PriceAlertObservation;
+  start?: string;
+  wrapped?: boolean;
+  readAhead: number;
+}
 
 export function readPriceObservation(providerId: string, code: string, data, now: number, maxAge: number): { observation?: PriceAlertObservation; reason?: string } {
   const currency = code.toLowerCase();
@@ -31,7 +38,7 @@ export function readPriceObservation(providerId: string, code: string, data, now
 }
 
 export class PriceAlertWorker {
-  // Bounds are per market/currency turn and count reservations, never skipped owners.
+  // Each market/currency turn has separate limits on evaluations and reservations.
   pageSize = 100;
   maxReservationsPerMarket: number;
   private positions = new Map<string, string>();
@@ -91,7 +98,7 @@ export class PriceAlertWorker {
       const markets = discovered.slice(first).concat(discovered.slice(0, first));
       const ids = [...new Set(markets.map(market => market.providerId))];
       const codes = [...new Set(markets.map(market => market.code))];
-      let continuations: PriceAlertObservation[] = [];
+      let continuations: MarketScan[] = [];
       // At most two provider requests in flight. Traffic depends only on markets.
       for (let i = 0; i < ids.length; i += this.options.coinGeckoBatchSize * 2) {
         if (this.circuit.paused) return 'paused';
@@ -112,20 +119,23 @@ export class PriceAlertWorker {
               data[market.providerId], Date.now(), this.options.maxSourceAgeMs);
             if (reason) { skip(reason); continue; }
             if (Math.abs(observation.change24hPct) < market.minThresholdPct) { skip('below_threshold'); continue; }
-            const outcome = await this.scan(observation, pool, skip);
+            // Keep the original wrap boundary for the whole poll. Paused rules stay eligible.
+            const key = `${market.providerId}:${market.code}`;
+            const scan = { key, observation, start: this.positions.get(key), readAhead: 1 };
+            const outcome = await this.scan(scan, pool, skip);
             if (outcome === 'error' || outcome === 'paused') return outcome;
-            if (outcome === 'capped') continuations.push(observation);
+            if (outcome === 'capped') continuations.push(scan);
           }
         }
       }
       // Every provider batch has had its first round. Retain one original
       // observation per capped market/currency; continuations never fetch prices.
       while (continuations.length) {
-        const next: PriceAlertObservation[] = [];
-        for (const observation of continuations) {
-          const outcome = await this.scan(observation, pool, skip);
+        const next: MarketScan[] = [];
+        for (const scan of continuations) {
+          const outcome = await this.scan(scan, pool, skip);
           if (outcome === 'error' || outcome === 'paused') return outcome;
-          if (outcome === 'capped') next.push(observation);
+          if (outcome === 'capped') next.push(scan);
         }
         continuations = next;
       }
@@ -160,12 +170,12 @@ export class PriceAlertWorker {
     const trigger = { rule, observation, externalUserId: registration.externalUserId, brazeDeviceId };
     if (!registration.priceAlertsEnabled || !registration.pushEnabled) {
       skip(registration.priceAlertsEnabled ? 'push_ineligible' : 'paused');
-      try {
-        if (await this.storage.markSuppressed(rule, now)) {
+      if (await this.storage.markSuppressed(rule, now)) {
+        try {
           this.analytics.track(trigger, now, registration.priceAlertsEnabled ? 'push_off' : 'price_alerts_off');
+        } catch {
+          skip('analytics_error');
         }
-      } catch {
-        skip('analytics_error');
       }
       return;
     }
@@ -181,18 +191,16 @@ export class PriceAlertWorker {
     return trigger;
   }
 
-  private async scan(observation: PriceAlertObservation, pool: PriceAlertDeliveryPool, skip: (reason: string) => void): Promise<ScanOutcome> {
-    const key = `${observation.providerId}:${observation.code}`;
-    const start = this.positions.get(key);
-    let after = start;
-    let wrapped = false;
+  private async scan(scan: MarketScan, pool: PriceAlertDeliveryPool, skip: (reason: string) => void): Promise<ScanOutcome> {
+    const { key, observation, start } = scan;
+    let after = this.positions.get(key);
+    let remaining = this.options.maxCandidatesPerMarket;
     let reserved = 0;
     const initialBufferSize = Math.min(this.pageSize, this.maxReservationsPerMarket);
     let buffer: PriceAlertRule[] = [];
     let nextRule = 0;
-    let readAhead = 1;
     try {
-      while (reserved < this.maxReservationsPerMarket) {
+      while (remaining > 0 && reserved < this.maxReservationsPerMarket) {
         const available = await pool.waitForCapacity();
         if (this.circuit.paused) return 'paused';
         const pageTime = Date.now();
@@ -202,18 +210,18 @@ export class PriceAlertWorker {
         }
         // Keep only unreserved rules across waits. MongoDB rechecks eligibility at reservation.
         if (nextRule === buffer.length) {
-          const limit = Math.max(initialBufferSize, readAhead);
-          buffer = await this.storage.candidates(observation, pageTime, after, wrapped ? start : undefined, limit, this.options.thresholds);
+          const limit = Math.min(remaining, Math.max(initialBufferSize, scan.readAhead));
+          buffer = await this.storage.candidates(observation, pageTime, after, scan.wrapped ? start : undefined, limit, this.options.thresholds);
           nextRule = 0;
           if (!buffer.length) {
-            if (!wrapped && start) { after = undefined; wrapped = true; continue; }
+            if (!scan.wrapped && start) { after = undefined; scan.wrapped = true; continue; }
             this.positions.delete(key);
             return 'complete';
           }
         }
 
         // Always reload preferences after waiting, including for partially processed batches.
-        const batchSize = Math.max(Math.min(initialBufferSize, available), readAhead);
+        const batchSize = Math.max(Math.min(initialBufferSize, available), scan.readAhead);
         const batch = buffer.slice(nextRule, nextRule + batchSize);
         const registrations = await this.storage.registrationsForRules(batch);
         const bySet = new Map(registrations.map(registration => [priceAlertSetForOwner(registration._id), registration]));
@@ -233,6 +241,7 @@ export class PriceAlertWorker {
             reserved++;
           }
           nextRule++;
+          remaining--;
           after = rule._id;
           this.positions.set(key, after);
           if (probe) {
@@ -243,7 +252,7 @@ export class PriceAlertWorker {
           if (reserved >= reservationLimit) break;
         }
         // Grow through runs of skipped rules, then return to the available slot count.
-        readAhead = reserved === reservedBeforeBatch ? Math.min(this.pageSize, batchSize * 4) : 1;
+        scan.readAhead = reserved === reservedBeforeBatch ? Math.min(this.pageSize, batchSize * 4) : 1;
       }
       return 'capped';
     } catch (err) {

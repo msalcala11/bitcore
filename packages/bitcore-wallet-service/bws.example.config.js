@@ -135,6 +135,7 @@ module.exports = {
     brazeFailureThreshold: 5, // consecutive network or server failures before pausing
     brazeRecoveryDelayMs: 60000, // minimum wait before trying one eligible alert
     maxReservationsPerMarket: 48, // successful reservations per market/currency turn
+    maxCandidatesPerMarket: 100, // all rules evaluated per turn, including paused subscriptions
     maxOutstandingDeliveries: 200, // buffered, queued and in-flight recipients across all markets
     maxEnabledRules: 20,
     // thresholds: [5, 10, 15, 20], // Optional override. Defaults also include 0.1 during internal testing.

@@ -30,7 +30,7 @@ function eligibleRule(rule: PriceAlertRule, now: number) {
 function checkAcknowledgement(result: UpdateWriteOpResult) {
   if (result?.result?.ok !== 1 || result.result['writeConcernError'] ||
       typeof result.matchedCount !== 'number' || typeof result.modifiedCount !== 'number') {
-    throw new Error('Price alert reservation was not positively acknowledged');
+    throw new Error('Price alert write was not positively acknowledged');
   }
 }
 
@@ -65,6 +65,7 @@ export class PriceAlertStorage {
     const rules = db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES);
     await Promise.all([
       rules.createIndex({ alertSetId: 1, enabled: 1 }),
+      rules.createIndex({ enabled: 1, nextEligibleAt: 1, thresholdPct: 1, providerId: 1, code: 1 }),
       rules.createIndex({ enabled: 1, providerId: 1, code: 1, _id: 1, thresholdPct: 1, nextEligibleAt: 1 }),
       db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES).createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 })
     ]);
@@ -125,7 +126,7 @@ export class PriceAlertStorage {
 
   markets(thresholds = PRICE_ALERT_DEFAULTS.thresholds) {
     return this.rules.aggregate<{ providerId: string; code: string; minThresholdPct: number }>([
-      { $match: { enabled: true, thresholdPct: { $in: thresholds } } },
+      { $match: { enabled: true, thresholdPct: { $in: thresholds }, ...outsideCooldown(Date.now()) } },
       { $group: { _id: { providerId: '$providerId', code: '$code' }, minThresholdPct: { $min: '$thresholdPct' } } },
       { $project: { _id: 0, providerId: '$_id.providerId', code: '$_id.code', minThresholdPct: 1 } },
       { $sort: { providerId: 1, code: 1 } }
@@ -190,6 +191,7 @@ export class PriceAlertStorage {
         { $or: [{ lastSuppressedAt: { $exists: false } }, { lastSuppressedAt: { $lte: cutoff } }] }
       ]
     }, { $set: { lastSuppressedAt: now } });
+    checkAcknowledgement(result);
     return result.modifiedCount === 1;
   }
 }

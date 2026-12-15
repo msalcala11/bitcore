@@ -197,6 +197,14 @@ export function canonicalCoinGeckoAsset(query: Record<string, unknown>, ignoreTo
   return { assetKey: `native:${sym}`, coin: sym };
 }
 
+function priceAlertMetadata(metadata?: { name?: string; symbol?: string }) {
+  if (typeof metadata?.name !== 'string' || !metadata.name.trim() ||
+      typeof metadata?.symbol !== 'string' || !metadata.symbol.trim()) {
+    throw badRequest('CoinGecko asset metadata unavailable');
+  }
+  return { name: metadata.name, symbol: metadata.symbol.toUpperCase() };
+}
+
 export class CoinGeckoService {
   request: any = request;
   storage: Storage;
@@ -356,15 +364,15 @@ export class CoinGeckoService {
   async resolvePriceAlertAsset(query: Record<string, unknown>): Promise<ResolvedPriceAlertAsset> {
     const asset = canonicalCoinGeckoAsset(query);
     const market = await this.resolveMarket(asset.coin, asset.chain, asset.tokenAddress);
-    const metadata = asset.tokenAddress ? market :
-      (await this.coinGeckoGetMarketStats({ params: { code: 'USD' }, query: { coin: asset.coin } }))[0];
-    if (typeof metadata?.name !== 'string' || !metadata.name.trim() ||
-        typeof metadata?.symbol !== 'string' || !metadata.symbol.trim()) {
-      throw badRequest('CoinGecko asset metadata unavailable');
-    }
+    const metadata = asset.tokenAddress ? priceAlertMetadata(market) : await this.withGlobalCache(
+      `cgPriceAlertMetadata:${market.id}`, Defaults.COIN_GECKO_CACHE_DURATION, async () => {
+        const headers = this.coinGeckoGetHeaders(this.coinGeckoGetCredentials().API_KEY);
+        const rows = await this.fetchMarketRows([market.id], 'usd', headers);
+        return priceAlertMetadata(rows.get(market.id));
+      });
     const tokenAsset = { ...asset };
     delete tokenAsset.coin;
-    return { ...(asset.tokenAddress ? tokenAsset : asset), providerId: market.id, name: metadata.name, symbol: metadata.symbol.toUpperCase() };
+    return { ...(asset.tokenAddress ? tokenAsset : asset), providerId: market.id, name: metadata.name, symbol: metadata.symbol };
   }
 
   // Alert observations intentionally bypass withGlobalCache and its stale fallback.
@@ -409,10 +417,7 @@ export class CoinGeckoService {
     );
   }
 
-  private async fetchMarketStats(ids: string[], vsCurrency: string): Promise<CoinMarketStats[]> {
-    const { API_KEY } = this.coinGeckoGetCredentials();
-    const headers = this.coinGeckoGetHeaders(API_KEY);
-
+  private async fetchMarketRows(ids: string[], vsCurrency: string, headers: Record<string, string | undefined>) {
     const marketsUrl = this.cgUrl('/v3/coins/markets', {
       vs_currency: vsCurrency,
       ids: ids.join(','),
@@ -430,7 +435,13 @@ export class CoinGeckoService {
       const id = (m?.id ?? '').toString().toLowerCase();
       if (id) marketById.set(id, m);
     }
+    return marketById;
+  }
 
+  private async fetchMarketStats(ids: string[], vsCurrency: string): Promise<CoinMarketStats[]> {
+    const { API_KEY } = this.coinGeckoGetCredentials();
+    const headers = this.coinGeckoGetHeaders(API_KEY);
+    const marketById = await this.fetchMarketRows(ids, vsCurrency, headers);
     const stats = await Promise.all(
       ids.map(async id => {
         const market = marketById.get(id);

@@ -733,6 +733,32 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     prices.callsFake(async () => market(4.999)); await worker().poll();
     expect(sent.length).to.equal(2);
   });
+  it('skips discovery of markets on cooldown until the exact eligibility boundary', async () => {
+    await register(); await rule();
+    const w = worker();
+    const candidates = sinon.spy(db, 'candidates');
+    await w.poll();
+    const reads = candidates.callCount;
+    clock.tick(PRICE_ALERT_COOLDOWN_MS - 1);
+    expect(await w.poll()).to.equal('idle');
+    expect(prices.callCount).to.equal(1);
+    expect(candidates.callCount).to.equal(reads);
+    clock.tick(1);
+    expect(await w.poll()).to.equal('complete');
+    expect(prices.callCount).to.equal(2);
+    expect(sent).to.have.length(2);
+  });
+  it('computes the market minimum from eligible rules only', async () => {
+    await register('low'); await register('high');
+    const low = await rule('low', 'USD', 5);
+    await rule('high', 'USD', 20);
+    await db.reserve(low, observation(), now);
+    expect(await db.markets()).to.deep.equal([{ providerId: 'bitcoin', code: 'USD', minThresholdPct: 20 }]);
+    const candidates = sinon.spy(db, 'candidates');
+    await worker().poll();
+    expect(prices.calledOnce).to.equal(true);
+    expect(candidates.called).to.equal(false);
+  });
   it('enforces a shared direction cooldown and fires again on a sustained condition', async () => {
     await register(); await rule(owner(), 'USD', 10);
     const w = worker();
@@ -805,6 +831,12 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       expect(failed).to.equal(true);
       expect(collection.updateOne.firstCall.args.length).to.equal(2); // no w override
     }
+  });
+  it('rejects an unacknowledged suppression write instead of treating it as already recorded', async () => {
+    const collection = { updateOne: sinon.stub().resolves({ result: { ok: 1 } }) };
+    const uncertain = new Storage({ db: { collection: () => collection } as any }).priceAlerts;
+    const result = await uncertain.markSuppressed(await rule(), now).catch(err => err);
+    expect(result).to.be.instanceOf(Error);
   });
   it('continues past paused prefixes and reaches rules beyond a reservation bound in one poll', async () => {
     for (let i = 0; i < 9; i++) { await register('owner' + i); await rule('owner' + i); }
@@ -1523,9 +1555,65 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         }
         expect((await db.getRule('1', 'market000')).nextEligibleAt).to.equal(now + PRICE_ALERT_COOLDOWN_MS);
         clock.tick(60_000);
-        expect(await w.poll()).to.equal('complete');
+        expect(await w.poll()).to.equal('idle');
+        expect(prices.callCount).to.equal(1);
         expect(http.callCount).to.equal(1);
       });
+    });
+
+    it('yields to another market before slow suppression writes exhaust quote freshness', async () => {
+      await seed([1000, 1]);
+      await pauseRange(1000, 0, 1000);
+      const quote = { ...market().bitcoin, last_updated_at: (now - options().maxSourceAgeMs + 5000) / 1000 };
+      prices.resolves({ market000: quote, market001: quote });
+      const mark = db.markSuppressed.bind(db);
+      const suppressed = sinon.stub(db, 'markSuppressed').callsFake(async (candidate, at) => {
+        clock.tick(6);
+        return mark(candidate, at);
+      });
+      const reserve = sinon.spy(db, 'reserve');
+      expect(await worker().poll()).to.equal('complete');
+      expect(sent.map(item => item.rule.providerId)).to.deep.equal(['market001']);
+      expect(reserve.firstCall.args[2] - now).to.equal(600);
+      expect(suppressed.callCount).to.equal(834);
+      expect(prices.callCount).to.equal(1);
+    });
+
+    it('counts every candidate and wraps a paused market only once across capped turns', async () => {
+      await seed([7, 1]);
+      const rows = await pauseRange(7, 0, 7);
+      const { w, claims, releaseAll } = holdPushes({ maxCandidatesPerMarket: 2 });
+      releaseAll();
+      (w as any).positions.set('market000:USD', rows[4]._id);
+      const mark = db.markSuppressed.bind(db);
+      const visited: string[] = [];
+      sinon.stub(db, 'markSuppressed').callsFake(async (candidate, at) => {
+        if (visited.length >= rows.length) throw new Error('Repeated a candidate');
+        visited.push(candidate._id);
+        return mark(candidate, at);
+      });
+      const turns: string[] = [];
+      const read = db.registrationsForRules.bind(db);
+      sinon.stub(db, 'registrationsForRules').callsFake(async batch => {
+        turns.push(batch[0].providerId);
+        return read(batch);
+      });
+      expect(await w.poll()).to.equal('complete');
+      expect(turns.slice(0, 2)).to.deep.equal(['market000', 'market001']);
+      expect(visited).to.deep.equal(rows.slice(5).concat(rows.slice(0, 5)).map(row => row._id));
+      expect(claims.callCount).to.equal(1);
+      expect(prices.callCount).to.equal(1);
+    });
+
+    it('continues past a suppression analytics error after a successful database write', async () => {
+      await seed([1, 1]);
+      await pauseRange(1, 0, 1);
+      const analytics = new PriceAlertAnalytics();
+      sinon.stub(analytics, 'track').onFirstCall().throws(new Error('tracking unavailable'));
+      const w = new PriceAlertWorker(db, provider, delivery, options(), analytics);
+      expect(await w.poll()).to.equal('complete');
+      expect(sent.map(item => item.rule.providerId)).to.deep.equal(['market001']);
+      expect((await db.getRule('1', 'market000')).lastSuppressedAt).to.equal(now);
     });
 
     it('reads 1,000 paused rules in bulk with one market reservation left and reaches the next market', async () => {
@@ -1548,8 +1636,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       const quote = { ...market().bitcoin, last_updated_at: (now - options().maxSourceAgeMs + 5000) / 1000 };
       prices.resolves({ market000: quote, market001: quote });
       expect(await worker().poll()).to.equal('complete');
-      // Two 48-row pages, ten full-size reads of the remaining rows and one terminal read.
-      expect(reads).to.be.at.most(25);
+      // The first 100-candidate turn reads 48, 48 and 4. Ten more pages plus one terminal read follow.
+      expect(reads).to.be.at.most(27);
       expect(suppressed.callCount).to.equal(1000);
       expect(sent).to.have.length(48);
       expect(sent[47].rule.providerId).to.equal('market001');
@@ -2102,6 +2190,27 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       });
     }
 
+    it('stops reservations and backs off after a suppression database failure', async () => {
+      await register('paused', { priceAlertsEnabled: false }); await rule('paused');
+      await register('eth'); await rule('eth', 'USD', 5, { ...asset, assetKey: 'native:eth', coin: 'eth', providerId: 'ethereum' });
+      prices.callsFake(async () => ({ ...market(), ethereum: market().bitcoin }));
+      const timer = useTimerClock();
+      const reserve = sinon.spy(db, 'reserve');
+      const mark = sinon.stub(db, 'markSuppressed').callsFake(async () => {
+        clock.tick(500);
+        throw new Error('suppression write failed');
+      });
+      const w = worker();
+      const poll = sinon.spy(w, 'poll');
+      try {
+        w.start();
+        expect(await poll.firstCall.returnValue).to.equal('error');
+        expect(mark.calledOnce).to.equal(true);
+        expect(reserve.called).to.equal(false);
+        expect(timer.lastCall.args[1]).to.equal(options().pollIntervalMs);
+      } finally { w.stop(); }
+    });
+
     it('waits a full interval after a market-discovery failure without reserving anything', async () => {
       await register(); await rule();
       const timer = useTimerClock();
@@ -2172,12 +2281,13 @@ describe('Price alert primary reads and configuration', () => {
   });
   it('defaults both switches on and rejects unbounded/invalid numeric settings', () => {
     expect(priceAlertOptions()).to.include({ enabled: true, workerEnabled: true, coinGeckoBatchSize: 100, maxEnabledRules: 20,
-      maxReservationsPerMarket: 48, maxOutstandingDeliveries: 200, brazeConcurrency: 4,
+      maxReservationsPerMarket: 48, maxCandidatesPerMarket: 100, maxOutstandingDeliveries: 200, brazeConcurrency: 4,
       brazeBatchSize: 50, brazeBatchWaitMs: 1000,
       brazeFailureThreshold: 5, brazeRecoveryDelayMs: 60_000 });
     for (const options of [{ coinGeckoBatchSize: 516 }, { maxEnabledRules: 0 }, { brazeConcurrency: NaN }, { pollIntervalMs: -1 },
       { brazeBatchSize: 0 }, { brazeBatchSize: 51 }, { brazeBatchSize: 2.5 }, { brazeBatchWaitMs: 0 },
       { brazeFailureThreshold: 0 }, { brazeFailureThreshold: 1.5 }, { brazeRecoveryDelayMs: 0 },
+      { maxCandidatesPerMarket: 0 }, { maxCandidatesPerMarket: 1.5 }, { maxCandidatesPerMarket: Infinity },
       { maxReservationsPerMarket: 0 }, { maxReservationsPerMarket: 2.5 }, { maxOutstandingDeliveries: -1 },
       { maxOutstandingDeliveries: Infinity }, { enabled: 'true' }]) {
       expect(() => priceAlertOptions(options as any)).to.throw();

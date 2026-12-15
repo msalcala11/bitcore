@@ -306,6 +306,7 @@ describe('Price alert daemon startup', function() {
       expect(output).not.to.include('Unexpected wallet index build');
       const keys = (await rules.indexes()).map(index => index.key);
       expect(keys).to.deep.include({ alertSetId: 1, enabled: 1 });
+      expect(keys).to.deep.include({ enabled: 1, nextEligibleAt: 1, thresholdPct: 1, providerId: 1, code: 1 });
       expect(keys).to.deep.include({ enabled: 1, providerId: 1, code: 1, _id: 1, thresholdPct: 1, nextEligibleAt: 1 });
 
       await rules.dropIndex('alertSetId_1_enabled_1');

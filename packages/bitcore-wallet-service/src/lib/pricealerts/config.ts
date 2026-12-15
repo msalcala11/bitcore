@@ -13,6 +13,7 @@ export const PRICE_ALERT_DEFAULTS = {
   brazeFailureThreshold: 5,
   brazeRecoveryDelayMs: 60000,
   maxReservationsPerMarket: 48,
+  maxCandidatesPerMarket: 100,
   maxOutstandingDeliveries: 200,
   maxEnabledRules: 20,
   // Remove 0.1 after internal push testing.
@@ -113,7 +114,7 @@ export function priceAlertOptions(opts: Partial<PriceAlertOptions> = {}): PriceA
   }
   for (const key of ['pollIntervalMs', 'maxSourceAgeMs', 'coinGeckoBatchSize', 'brazeTimeoutMs', 'brazeConcurrency',
     'brazeBatchSize', 'brazeBatchWaitMs', 'brazeFailureThreshold', 'brazeRecoveryDelayMs',
-    'maxReservationsPerMarket', 'maxOutstandingDeliveries', 'maxEnabledRules']) {
+    'maxReservationsPerMarket', 'maxCandidatesPerMarket', 'maxOutstandingDeliveries', 'maxEnabledRules']) {
     if (!Number.isSafeInteger(result[key]) || result[key] <= 0) {
       throw new Error(`priceAlertsOpts.${key} must be a positive integer`);
     }
