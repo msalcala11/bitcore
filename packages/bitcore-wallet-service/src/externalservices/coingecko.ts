@@ -27,7 +27,8 @@ type CoinMarketStats = {
 
 type FiatRatePoint = { ts: number; rate: number };
 
-type AssetMarket = { marketCapUsd: number | null; isStableCoin: boolean };
+// Snapshots published before market IDs were exposed remain readable until the next refresh.
+type AssetMarket = { marketId?: string; marketCapUsd: number | null; isStableCoin: boolean };
 type MarketIdentity = { id: string; name?: string; symbol?: string };
 type TokenMarket = Required<MarketIdentity>;
 export type AssetMetadata = {
@@ -657,6 +658,11 @@ export class CoinGeckoService {
     const bridged = await this.fetchStablecoinIds('bridged-stablecoins', getNext);
     for (const id of bridged) stablecoins.add(id);
     const markets = new Map<string, AssetMarket>();
+    const marketData = (marketId: string, cap: number | null): AssetMarket => ({
+      marketId,
+      marketCapUsd: cap !== null && cap >= 0 ? cap : null,
+      isStableCoin: stablecoins.has(marketId)
+    });
     const fetchBatch = async (batch: string[], { optional = false } = {}) => {
       const url = this.cgUrl('/v3/simple/price', {
         ids: batch.join(','), vs_currencies: 'usd', include_market_cap: true
@@ -672,8 +678,7 @@ export class CoinGeckoService {
           if (optional) continue;
           throw new Error('Invalid CoinGecko price entry');
         }
-        const cap = asNumberOrNull(price.usd_market_cap);
-        markets.set(id, { marketCapUsd: cap !== null && cap >= 0 ? cap : null, isStableCoin: stablecoins.has(id) });
+        markets.set(id, marketData(id, asNumberOrNull(price.usd_market_cap)));
       }
     };
     for (const batch of this.priceIdBatches(ids)) await fetchBatch(batch);
@@ -694,7 +699,7 @@ export class CoinGeckoService {
     const tokenMarkets: Record<string, TokenMarket> = {};
     for (const [key, id] of contracts) {
       if (!id) continue;
-      tokens[key] = markets.get(id) ?? { marketCapUsd: null, isStableCoin: stablecoins.has(id) };
+      tokens[key] = markets.get(id) ?? marketData(id, null);
       const market = marketsById.get(id);
       if (market) tokenMarkets[key] = market;
     }

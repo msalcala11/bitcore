@@ -86,6 +86,8 @@ describe('CoinGecko asset metadata', () => {
   afterEach(() => { config.coinGecko = previous; sinon.restore(); });
 
   describe('cached token contract fallback', () => {
+    const usdcMarket = { marketId: usdc.id, marketCapUsd: 200, isStableCoin: true };
+    const unpricedBridged = { marketId: 'bridged-usdc', marketCapUsd: null, isStableCoin: true };
     const alias = '0x' + 'cD'.repeat(20);
     const mint = 'So11111111111111111111111111111111111111112';
     const tokenEntries = (count: number) => Array.from({ length: count }, (_, i) => ({
@@ -116,9 +118,9 @@ describe('CoinGecko asset metadata', () => {
       read.withArgs('cgTokenList:optimistic-ethereum').callsArgWith(2, new Error('unavailable'));
       const { tokens } = await cg.fetchAssetMetadata();
       for (const chain of ['eth', 'arb', 'matic', 'op']) {
-        expect(tokens[`token:${chain}:${alias.toLowerCase()}`]).to.deep.equal({ marketCapUsd: 200, isStableCoin: true });
+        expect(tokens[`token:${chain}:${alias.toLowerCase()}`]).to.deep.equal(usdcMarket);
       }
-      expect(tokens['token:sol:' + mint]).to.deep.equal({ marketCapUsd: 200, isStableCoin: true });
+      expect(tokens['token:sol:' + mint]).to.deep.equal(usdcMarket);
       expect(new Set(read.args.map(([key]) => key)).size).to.equal(read.callCount);
       expect(calls.some(u => u.pathname.includes('/token_lists/'))).to.equal(false);
     });
@@ -144,7 +146,7 @@ describe('CoinGecko asset metadata', () => {
         : { statusCode: 200, body: { id: 'usd-coin' } });
 
       const { tokens } = await cg.fetchAssetMetadata();
-      expect(tokens['token:eth:' + alias.toLowerCase()]).to.deep.equal({ marketCapUsd: 200, isStableCoin: true });
+      expect(tokens['token:eth:' + alias.toLowerCase()]).to.deep.equal(usdcMarket);
       expect(contract.firstCall.args[0]).to.equal('/api/v3/coins/ethereum/contract/' + alias.toLowerCase());
       expect(contract.args.filter(([path]) => path.includes('/arbitrum-one/'))).to.have.length(49);
       expect(contract.callCount).to.equal(50);
@@ -165,7 +167,7 @@ describe('CoinGecko asset metadata', () => {
         ['/api/v3/coins/solana/contract/' + mint],
         ['/api/v3/coins/arbitrum-one/contract/' + alias.toLowerCase()]
       ]);
-      expect(tokens['token:sol:' + mint]).to.deep.equal({ marketCapUsd: 200, isStableCoin: true });
+      expect(tokens['token:sol:' + mint]).to.deep.equal(usdcMarket);
     });
 
     it('does not read notification lists when wallet contracts use the full budget', async () => {
@@ -189,8 +191,8 @@ describe('CoinGecko asset metadata', () => {
         ['/api/v3/coins/ethereum/contract/' + alias.toLowerCase()],
         ['/api/v3/coins/polygon-pos/contract/' + alias.toLowerCase()]
       ]);
-      expect(tokens['token:eth:' + alias.toLowerCase()]).to.deep.equal({ marketCapUsd: 200, isStableCoin: true });
-      expect(tokens['token:matic:' + alias.toLowerCase()]).to.deep.equal({ marketCapUsd: 100, isStableCoin: false });
+      expect(tokens['token:eth:' + alias.toLowerCase()]).to.deep.equal(usdcMarket);
+      expect(tokens['token:matic:' + alias.toLowerCase()]).to.deep.equal({ marketId: 'other', marketCapUsd: 100, isStableCoin: false });
       expect(calls.filter(u => u.pathname.endsWith('/simple/price'))).to.have.length(1);
       expect(calls.some(u => u.pathname.includes('/token_lists/'))).to.equal(false);
     });
@@ -202,7 +204,7 @@ describe('CoinGecko asset metadata', () => {
       const { tokens, tokenMarkets } = await cg.fetchAssetMetadata();
       expect(tokenMarkets['token:sol:' + mint]).to.deep.equal(market);
       expect(contract.args).to.deep.equal([['/api/v3/coins/solana/contract/' + mint]]);
-      expect(tokens['token:sol:' + mint]).to.deep.equal({ marketCapUsd: 100, isStableCoin: true });
+      expect(tokens['token:sol:' + mint]).to.deep.equal({ marketId: market.id, marketCapUsd: 100, isStableCoin: true });
       expect(calls.filter(u => u.searchParams.get('ids')?.includes('bridged-usdc'))).to.have.length(1);
     });
 
@@ -266,7 +268,7 @@ describe('CoinGecko asset metadata', () => {
       const { tokens } = await cg.fetchAssetMetadata();
       expect(contract.calledTwice).to.equal(true);
       expect(calls.at(-1).pathname).to.include('/contract/');
-      expect(tokens['token:eth:' + alias.toLowerCase()]).to.deep.equal({ marketCapUsd: null, isStableCoin: true });
+      expect(tokens['token:eth:' + alias.toLowerCase()]).to.deep.equal(unpricedBridged);
       expect(tokens).not.to.have.property('token:eth:' + next);
       expect(tokens['token:eth:' + eth.toLowerCase()].marketCapUsd).to.equal(200);
     });
@@ -286,7 +288,7 @@ describe('CoinGecko asset metadata', () => {
         lists({ 'cgTokenList:ethereum': order });
         const { tokens } = await cg.fetchAssetMetadata();
         const markets = entries.map(({ address }) => tokens['token:eth:' + address]);
-        expect(markets[1]).to.deep.equal({ marketCapUsd: null, isStableCoin: true });
+        expect(markets[1]).to.deep.equal(unpricedBridged);
         expect(markets.map(m => m.marketCapUsd)).to.deep.equal([11, null, 33]);
       }
     });
@@ -301,7 +303,7 @@ describe('CoinGecko asset metadata', () => {
       expect(calls.at(-1).searchParams.get('ids')).to.equal('bridged-usdc');
       expect(tokens['token:eth:' + eth.toLowerCase()].marketCapUsd).to.equal(200);
       for (const chain of ['eth', 'base']) {
-        expect(tokens[`token:${chain}:${alias.toLowerCase()}`]).to.deep.equal({ marketCapUsd: null, isStableCoin: true });
+        expect(tokens[`token:${chain}:${alias.toLowerCase()}`]).to.deep.equal(unpricedBridged);
       }
     });
 
@@ -329,12 +331,12 @@ describe('CoinGecko asset metadata', () => {
       ['token:sol:' + sol]: usdc,
       ['token:base:' + eth.toLowerCase()]: { id: 'other', name: 'Other', symbol: 'usdc' }
     });
-    expect(native['native:btc']).to.deep.equal({ marketCapUsd: 100, isStableCoin: false });
-    expect(native['native:arc']).to.deep.equal({ marketCapUsd: 200, isStableCoin: true });
+    expect(native['native:btc']).to.deep.equal({ marketId: 'bitcoin', marketCapUsd: 100, isStableCoin: false });
+    expect(native['native:arc']).to.deep.equal({ marketId: usdc.id, marketCapUsd: 200, isStableCoin: true });
     expect(tokens).to.deep.equal({
       ['token:eth:' + eth.toLowerCase()]: native['native:arc'],
       ['token:sol:' + sol]: native['native:arc'],
-      ['token:base:' + eth.toLowerCase()]: { marketCapUsd: 100, isStableCoin: false }
+      ['token:base:' + eth.toLowerCase()]: { marketId: 'other', marketCapUsd: 100, isStableCoin: false }
     });
     expect(calls).to.have.length(4);
     expect(calls[3].searchParams.get('ids').split(',').filter(id => id === 'usd-coin')).to.have.length(1);
@@ -344,8 +346,10 @@ describe('CoinGecko asset metadata', () => {
     coins = [...coinList, { id: 'bridged-usdc', symbol: 'usdc', platforms: { 'polygon-pos': eth, 'arbitrum-one': eth } }];
     bridged = [[{ id: 'bridged-usdc' }, { id: 'usd-coin' }]];
     const { native, tokens } = await cg.fetchAssetMetadata();
-    expect(tokens['token:matic:' + eth.toLowerCase()].isStableCoin).to.equal(true);
-    expect(tokens['token:arb:' + eth.toLowerCase()].isStableCoin).to.equal(true);
+    expect(tokens['token:matic:' + eth.toLowerCase()]).to.deep.equal({
+      marketId: 'bridged-usdc', marketCapUsd: 100, isStableCoin: true
+    });
+    expect(tokens['token:arb:' + eth.toLowerCase()]).to.deep.equal(tokens['token:matic:' + eth.toLowerCase()]);
     expect(native['native:arc'].isStableCoin).to.equal(true);
     expect(tokens['token:base:' + eth.toLowerCase()].isStableCoin).to.equal(false);
   });
@@ -377,8 +381,8 @@ describe('CoinGecko asset metadata', () => {
       clock.tick(1);
     }
     const { native, tokens } = await pending;
-    expect(tokens['token:base:' + eth.toLowerCase()]).to.deep.equal({ marketCapUsd: null, isStableCoin: true });
-    expect(native['native:eth'].marketCapUsd).to.equal(null);
+    expect(tokens['token:base:' + eth.toLowerCase()]).to.deep.equal({ marketId: 'other', marketCapUsd: null, isStableCoin: true });
+    expect(native['native:eth']).to.deep.equal({ marketId: 'ethereum', marketCapUsd: null, isStableCoin: false });
     expect(calls).to.have.length(5);
   });
 
@@ -417,7 +421,9 @@ describe('CoinGecko asset metadata', () => {
     for (const list of [assets.slice().reverse(), assets]) {
       coins = list;
       const { tokens } = await cg.fetchAssetMetadata();
-      expect(tokens['token:eth:' + unpriced.platforms.ethereum].marketCapUsd).to.equal(null);
+      expect(tokens['token:eth:' + unpriced.platforms.ethereum]).to.deep.equal({
+        marketId: unpriced.id, marketCapUsd: null, isStableCoin: false
+      });
     }
     expect(calls[calls.length - 1].searchParams.get('ids')).to.equal(unpriced.id);
   });
@@ -556,6 +562,32 @@ describe('Asset metadata API and refresh (Mongo)', function() {
     afterEach(async () => {
       config.coinGecko = previous;
       await clearOwner();
+    });
+
+    it('publishes marketId in both scopes after refreshing a legacy snapshot, even without market caps', async () => {
+      const cache = storage.db.collection(Storage.collections.CACHE);
+      await cache.insertOne({ _id: 'assetMetadata:v1', ...snapshot, updatedAt: now - 1, refreshAfter: now });
+      const legacy = await supertest(app).get(path).expect(200);
+      expect(legacy.body.assets).to.deep.equal({ ...snapshot.native, ...snapshot.tokens });
+
+      await refreshAssetMetadata(storage, cg);
+      const native = (await supertest(app).get(path + '?scope=native').expect(200)).body.assets;
+      expect(native['native:btc']).to.deep.equal({ marketId: 'bitcoin', marketCapUsd: null, isStableCoin: false });
+      expect(native['native:arc']).to.deep.equal({ marketId: 'usd-coin', marketCapUsd: null, isStableCoin: true });
+      expect(Object.keys(native).every(key => key.startsWith('native:'))).to.equal(true);
+      for (const suffix of ['', '?scope=all']) {
+        const { body } = await supertest(app).get(path + suffix).expect(200);
+        expect(body).to.deep.equal({
+          updatedAt: now,
+          assets: {
+            ...native,
+            [assetKey]: native['native:arc'],
+            ['token:sol:' + sol]: native['native:arc'],
+            ['token:base:' + eth.toLowerCase()]: { marketId: 'other', marketCapUsd: null, isStableCoin: false }
+          }
+        });
+      }
+      expect(get.callCount).to.equal(4);
     });
 
     it('creates a new rule from a refreshed contract without a provider request, even with an unknown cap', async () => {
@@ -779,7 +811,7 @@ describe('Asset metadata API and refresh (Mongo)', function() {
       await cg.coinGeckoGetTokens({ params: { chain: 'eth' }, query: {} });
       await refreshAssetMetadata(storage, cg);
       const { body } = await supertest(app).get(path).expect(200);
-      expect(body.assets['token:eth:' + alias]).to.deep.equal({ marketCapUsd: 123, isStableCoin: true });
+      expect(body.assets['token:eth:' + alias]).to.deep.equal({ marketId: usdc.id, marketCapUsd: 123, isStableCoin: true });
       expect((await cg.resolvePriceAlertAsset({ chain: 'eth', tokenAddress: alias })).providerId).to.equal(usdc.id);
       expect(requests.filter(key => key.includes('/contract/'))).to.have.length(1);
       clock.tick(Defaults.COIN_GECKO_CACHE_DURATION);
