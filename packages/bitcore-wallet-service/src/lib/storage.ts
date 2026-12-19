@@ -224,19 +224,15 @@ export class Storage {
     }, { expireAfterSeconds: 0 });
   }
 
-  connect(opts, cb) {
-    if (this.db) return cb();
-    this.connectDb(opts, err => {
-      if (err) return cb(err);
+  connect(opts, cb, initializeIndexes?: (db: Db) => Promise<void>) {
+    // A service can require its own indexes before it starts, including on an index retry.
+    const ready = () => {
+      if (initializeIndexes) return initializeIndexes(this.db).then(() => cb(), cb);
       Storage.createIndexes(this.db);
-      return cb();
-    });
-  }
-
-  // Open the database without assuming which service's indexes are needed.
-  connectDb(opts, cb) {
+      cb();
+    };
+    if (this.db) return initializeIndexes ? ready() : cb();
     opts = opts || {};
-    if (this.db) return cb();
     const config = opts.mongoDb || {};
 
     if (opts.secondaryPreferred) {
@@ -263,7 +259,7 @@ export class Storage {
       this.client = client;
 
       logger.info('Connected to MongoDB database %s', this.db.databaseName);
-      return cb();
+      ready();
     });
   }
 

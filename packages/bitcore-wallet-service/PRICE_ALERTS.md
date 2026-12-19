@@ -193,10 +193,10 @@ The worker checks expiry atomically, so it can reuse a record before the TTL ind
 Stop all old workers before rollout because they send to entire profiles. Deploy the API and workers
 before the app. Older API versions reject the new field. Existing registrations resume delivery when
 the app supplies a device ID. Previous profile-wide reservations expire via TTL. Rule cooldowns survive.
-The worker builds separate indexes for listing rules, discovering eligible markets and scanning
-rules in ID order before polling. Transient connection
-and index errors, including DNS and write-concern timeouts, retry with backoff from one second to one minute. Permanent errors stop
-startup. [Index definitions](src/lib/pricealerts/storage.ts#L69-L77)
+The worker uses BWS `Storage.connect()` and waits for the [three rule indexes and delivery TTL index](src/lib/pricealerts/storage.ts)
+before polling. Other services keep their usual startup behavior. Transient connection, server and index
+errors retry with exponential backoff from one second to one minute. Index retries reuse the connection.
+Invalid configuration, authentication failures, certificate failures and incompatible indexes stop startup.
 
 ### Upgrading existing rules
 

@@ -142,7 +142,7 @@ describe('Price alert daemon startup', function() {
     const { Storage } = require(${JSON.stringify(require.resolve('../../src/lib/storage'))});
     const { PriceAlertWorker } = require(${JSON.stringify(require.resolve('../../src/lib/pricealerts/worker'))});
   `;
-  const noConnect = 'Storage.prototype.connectDb = () => { throw new Error("Unexpected storage connection"); };';
+  const noConnect = 'Storage.prototype.connect = () => { throw new Error("Unexpected storage connection"); };';
   const noPoll = 'PriceAlertWorker.prototype.poll = () => { throw new Error("Unexpected poll"); };';
   const daemon = (settings, switches, setup = workerModules + noConnect + noPoll) => spawnSync(process.execPath, ['-e', `
     const config = require(${JSON.stringify(require.resolve('../../src/config'))}).default;
@@ -227,12 +227,12 @@ describe('Price alert daemon startup', function() {
     const result = daemon(valid, undefined, `
       ${workerModules}
       ${setup}
-      const connect = Storage.prototype.connectDb;
+      const connect = Storage.prototype.connect;
       let attempts = 0, storage;
-      Storage.prototype.connectDb = function(opts, done) {
+      Storage.prototype.connect = function(opts, done, initialize) {
         attempts++;
         storage = this;
-        return connect.call(this, opts, done);
+        return connect.call(this, opts, done, initialize);
       };
       PriceAlertWorker.prototype.poll = async function() {
         this.stop();
@@ -422,7 +422,7 @@ describe('Price alert MongoDB startup', () => {
     const clock = sandbox.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     sandbox.stub(logger, 'warn');
     const storage = new Storage();
-    const connect = sandbox.stub(storage, 'connectDb');
+    const connect = sandbox.stub(storage, 'connect');
     const indexes = sandbox.stub(PriceAlertStorage, 'createIndexes').resolves();
     const ready = sandbox.spy();
     const networkError = new MongoNetworkError('connection refused');
@@ -432,6 +432,7 @@ describe('Price alert MongoDB startup', () => {
     for (const [i, delay] of delays.entries()) {
       expect(connect.callCount).to.equal(i + 1);
       expect(connect.lastCall.args[0]).to.deep.equal({ mongoDb: testConfig.mongoDb });
+      expect(connect.lastCall.args[2]).to.equal(indexes);
       // A slow, still-pending connection must not start another attempt.
       clock.tick(120000);
       expect(connect.callCount).to.equal(i + 1);
@@ -455,7 +456,8 @@ describe('Price alert MongoDB startup', () => {
     const clock = sandbox.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     sandbox.stub(logger, 'warn');
     const storage = new Storage();
-    sandbox.stub(storage, 'connectDb').callsArg(1);
+    const client = { db: () => ({ databaseName: 'bws_test' }) };
+    const dial = sandbox.stub(MongoClient, 'connect').callsArgWith(2, null, client);
     const indexes = sandbox.stub(PriceAlertStorage, 'createIndexes');
     indexes.onFirstCall().rejects(new MongoNetworkError('temporary failure while building indexes'));
     let finish: () => void;
@@ -466,6 +468,8 @@ describe('Price alert MongoDB startup', () => {
     clock.tick(999);
     expect(indexes.callCount).to.equal(1);
     clock.tick(1);
+    clock.tick(120000);
+    expect(dial.calledOnce).to.equal(true);
     expect(indexes.callCount).to.equal(2);
     expect(ready.called).to.equal(false);
     finish();
@@ -479,7 +483,7 @@ describe('Price alert MongoDB startup', () => {
     for (const error of [new MongoParseError('invalid URI'), Object.assign(new Error('invalid DNS name'), { code: 'EBADNAME' }), auth,
       Object.assign(new MongoServerSelectionError('selection failed'), { reason: { error: auth } })]) {
       const storage = new Storage();
-      const connect = sandbox.stub(storage, 'connectDb').callsArgWith(1, error);
+      const connect = sandbox.stub(storage, 'connect').callsArgWith(1, error);
       const ready = sandbox.spy();
       connectPriceAlertStorage(storage, testConfig.mongoDb, ready);
       expect(ready.calledOnceWithExactly(error)).to.equal(true);
@@ -490,8 +494,7 @@ describe('Price alert MongoDB startup', () => {
 
   it('keeps unconfirmed code 64 timeouts and conflicting index options fatal', async () => {
     const clock = sandbox.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const storage = new Storage();
-    sandbox.stub(storage, 'connectDb').callsArg(1);
+    const storage = new Storage({ db: {} as any });
     const indexes = sandbox.stub(PriceAlertStorage, 'createIndexes');
     const details = [
       { code: 64 },
@@ -511,34 +514,41 @@ describe('Price alert MongoDB startup', () => {
     expect(indexes.callCount).to.equal(details.length);
   });
 
-  for (const [message, reason] of [
-    ['self-signed certificate', 'TLS: self-signed certificate'],
-    ['unable to verify the first certificate', 'TLS: untrusted certificate chain'],
-    ['unexpected transport failure', 'MongoDB network error']
-  ]) {
-    it(`reports a safe retry diagnosis for a wrapped ${message}`, async () => {
+  for (const message of ['self-signed certificate', 'unable to verify the first certificate',
+    'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'authentication failed']) {
+    it(`stops immediately on a wrapped ${message}`, () => {
       const clock = sandbox.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const warn = sandbox.stub(logger, 'warn');
       const storage = new Storage();
-      const connect = sandbox.stub(storage, 'connectDb');
-      sandbox.stub(PriceAlertStorage, 'createIndexes').resolves();
-      const secret = 'mongodb+srv://operator:private-password@private.example/bws_test';
-      const underlying = new MongoNetworkError(new Error(`${message}\n${secret}`));
-      const failure = Object.assign(new MongoServerSelectionError('selection failed'), { reason: { error: underlying } });
-      connect.onFirstCall().callsArgWith(1, failure);
-      connect.onSecondCall().callsArg(1);
+      const error = new MongoNetworkError(message);
+      const failure = Object.assign(new MongoServerSelectionError('selection failed'), { reason: { error } });
+      const connect = sandbox.stub(storage, 'connect').callsArgWith(1, failure);
       const ready = sandbox.spy();
       connectPriceAlertStorage(storage, testConfig.mongoDb, ready);
-      expect(warn.calledOnce).to.equal(true);
-      const log = format(...warn.firstCall.args);
-      expect(log).to.include(reason).and.to.include('Retrying in 1000 ms');
-      expect(log).not.to.include('private-password');
-      expect(log).not.to.include('private.example');
-      expect(log).not.to.include('\n');
-      expect(ready.called).to.equal(false);
-      clock.tick(1000);
-      await Promise.resolve();
-      expect(ready.calledOnce).to.equal(true);
+      clock.tick(120000);
+      expect(ready.calledOnceWithExactly(failure)).to.equal(true);
+      expect(connect.calledOnce).to.equal(true);
+      expect(warn.called).to.equal(false);
     });
   }
+
+  it('retries a wrapped transport error without logging connection details', () => {
+    const clock = sandbox.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const warn = sandbox.stub(logger, 'warn');
+    const storage = new Storage();
+    const connect = sandbox.stub(storage, 'connect');
+    const error = new MongoNetworkError('unexpected transport failure mongodb+srv://operator:private-password@private.example/bws_test');
+    const failure = Object.assign(new MongoServerSelectionError('selection failed'), { reason: { error } });
+    connect.onFirstCall().callsArgWith(1, failure);
+    connect.onSecondCall().callsArg(1);
+    const ready = sandbox.spy();
+    connectPriceAlertStorage(storage, testConfig.mongoDb, ready);
+    expect(warn.calledOnce).to.equal(true);
+    const log = format(...warn.firstCall.args);
+    expect(log).to.include('MongoDB network error').and.to.include('Retrying in 1000 ms');
+    expect(log).not.to.match(/private|mongodb:|\n/);
+    expect(ready.called).to.equal(false);
+    clock.tick(1000);
+    expect(ready.calledOnce).to.equal(true);
+  });
 });
