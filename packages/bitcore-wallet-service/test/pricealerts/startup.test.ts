@@ -6,9 +6,10 @@ import { format } from 'util';
 import { expect } from 'chai';
 import { MongoClient, MongoError, MongoNetworkError, MongoParseError, MongoServerSelectionError, MongoWriteConcernError, ObjectID } from 'mongodb';
 import sinon from 'sinon';
+import { brazeAnalyticsTarget } from '../../src/lib/brazeConfig';
 import logger from '../../src/lib/logger';
 import {
-  priceAlertAnalyticsTarget, priceAlertOptions, validatePriceAlertBrazeSettings, validatePriceAlertCoinGeckoSettings
+  priceAlertOptions, validatePriceAlertBrazeSettings, validatePriceAlertCoinGeckoSettings
 } from '../../src/lib/pricealerts/config';
 import { PriceAlertStorage } from '../../src/lib/pricealerts/storage';
 import { Storage } from '../../src/lib/storage';
@@ -100,21 +101,21 @@ describe('Price alert daemon startup', function() {
   });
 
   it('requires both shared tracking settings and rejects placeholder or malformed credentials', () => {
-    expect(priceAlertAnalyticsTarget()).to.equal(undefined);
+    expect(brazeAnalyticsTarget()).to.equal(undefined);
     for (const bwsTrackEventApiKey of [undefined, null, '', '  ', 'bad\nkey', 'You_have_to_put_something_here',
       'braze_bws_track_event_api_key_here', 1234]) {
-      expect(priceAlertAnalyticsTarget({ bwsTrackEventApi: 'https://events.invalid', bwsTrackEventApiKey })).to.equal(undefined);
+      expect(brazeAnalyticsTarget({ bwsTrackEventApi: 'https://events.invalid', bwsTrackEventApiKey })).to.equal(undefined);
     }
     for (const { settings, field } of invalid) {
       if (field !== 'pushServerUrlBraze') continue;
-      expect(priceAlertAnalyticsTarget({ bwsTrackEventApi: settings.pushServerUrlBraze, bwsTrackEventApiKey: 'track' }))
+      expect(brazeAnalyticsTarget({ bwsTrackEventApi: settings.pushServerUrlBraze, bwsTrackEventApiKey: 'track' }))
         .to.equal(undefined);
     }
   });
 
   it('keeps tracking and push URLs, path prefixes and credentials separate', () => {
     const push = validatePriceAlertBrazeSettings({ ...valid, pushServerUrlBraze: ' https://braze.invalid/relay/v1///\n' });
-    const analytics = priceAlertAnalyticsTarget({ bwsTrackEventApi: 'https://events.invalid/api///', bwsTrackEventApiKey: 'track' });
+    const analytics = brazeAnalyticsTarget({ bwsTrackEventApi: 'https://events.invalid/api///', bwsTrackEventApiKey: 'track' });
     expect(push).to.deep.equal({
       messagesSendUrl: 'https://braze.invalid/relay/v1/messages/send',
       authorization: 'Bearer ' + valid.authorizationKeyBraze
@@ -257,7 +258,7 @@ describe('Price alert daemon startup', function() {
     const output = verifyDiscovery(`
       config.braze = { bwsTrackEventApi: 'https://events.invalid/relay/', bwsTrackEventApiKey: 'tracking-key' };
     `, 1, `
-      this.analytics.request = (req, done) => {
+      require(${JSON.stringify(require.resolve('../../src/lib/braze'))}).brazeService.request = (req, done) => {
         if (req.url === 'https://events.invalid/relay/users/track' && req.headers.Authorization === 'Bearer tracking-key') {
           console.log('Used shared Braze tracking settings');
         }

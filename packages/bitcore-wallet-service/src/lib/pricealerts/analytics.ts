@@ -1,6 +1,7 @@
-import request from 'request';
+import { brazeService } from '../braze';
 import logger from '../logger';
-import type { BrazeAnalyticsTarget } from './config';
+import type { BrazeEvent } from '../braze';
+import type { BrazeAnalyticsTarget } from '../brazeConfig';
 import type { PriceAlertTrigger } from './delivery';
 
 const EVENT = 'BitPay App - Price Alert Triggered';
@@ -9,18 +10,9 @@ const MAX_PENDING = 2000;
 
 type SuppressionReason = 'push_off' | 'price_alerts_off' | 'rate_limit';
 
-interface BrazeEvent {
-  name: string;
-  external_id: string;
-  time: string;
-  _update_existing_only: true;
-  properties: Record<string, unknown>;
-}
-
 // Keep a bounded, best-effort queue. A slow analytics endpoint must never
 // hold up delivery, consume a new reservation or retry a push.
 export class PriceAlertAnalytics {
-  request = request;
   private pending: BrazeEvent[] = [];
   private sending = false;
   private dropped = 0;
@@ -52,38 +44,23 @@ export class PriceAlertAnalytics {
       _update_existing_only: true,
       properties
     });
-    if (this.pending.length >= BATCH_SIZE) this.flush();
+    if (this.pending.length >= BATCH_SIZE) void this.flush();
   }
 
-  flush() {
+  async flush() {
     if (!this.target || this.sending || !this.pending.length) return;
     this.sending = true;
-    const events = this.pending.splice(0, BATCH_SIZE);
-    const done = (err, response?, body?) => {
-      const data = body ?? response?.body;
-      const status = response?.statusCode;
-      const errorCount = Array.isArray(data?.errors) ? data.errors.length : 0;
-      // A successful response can include per-event failures. Never replay a
-      // partially accepted batch or log payloads that could contain user IDs.
-      if (err || !(status >= 200 && status < 300) || data?.message !== 'success' || errorCount ||
-          (data.events_processed != null && data.events_processed !== events.length)) {
-        logger.warn('Braze price alert analytics batch failed or incomplete: %o', { status, count: events.length, errorCount });
-      }
+    try {
+      await brazeService.trackEvents(this.pending.splice(0, BATCH_SIZE), this.target);
+    } catch {
+      logger.warn('Price alert analytics batch failed');
+    } finally {
       if (this.dropped) {
         logger.warn('Dropped %d price alert events while analytics was backlogged', this.dropped);
         this.dropped = 0;
       }
       this.sending = false;
-      this.flush();
-    };
-    try {
-      this.request({
-        method: 'POST', url: this.target.usersTrackUrl,
-        headers: { 'Content-Type': 'application/json', Authorization: this.target.authorization },
-        json: true, body: { events }, timeout: 5000, followRedirect: false
-      }, done);
-    } catch (err) {
-      done(err);
+      void this.flush();
     }
   }
 }

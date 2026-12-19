@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import config from '../config';
+import { brazeAnalyticsTarget } from '../lib/brazeConfig';
 import logger from '../lib/logger';
 import {
-  priceAlertAnalyticsTarget, priceAlertOptions, validatePriceAlertBrazeSettings, validatePriceAlertCoinGeckoSettings
+  priceAlertOptions, validatePriceAlertBrazeSettings, validatePriceAlertCoinGeckoSettings
 } from '../lib/pricealerts/config';
 
 async function start() {
@@ -16,7 +17,7 @@ async function start() {
 
   const braze = validatePriceAlertBrazeSettings(config.pushNotificationsOpts, options);
   validatePriceAlertCoinGeckoSettings(config.coinGecko);
-  const analytics = priceAlertAnalyticsTarget(config.braze);
+  const analytics = brazeAnalyticsTarget(config.braze);
   if (!analytics && (config.braze?.bwsTrackEventApi || config.braze?.bwsTrackEventApiKey)) {
     logger.warn('Check braze.bwsTrackEventApi and braze.bwsTrackEventApiKey. Price alert events will only be logged locally.');
   }

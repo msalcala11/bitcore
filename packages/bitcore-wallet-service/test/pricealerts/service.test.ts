@@ -8,6 +8,8 @@ import sinon from 'sinon';
 import supertest from 'supertest';
 import config from '../../src/config';
 import { CoinGeckoService, canonicalCoinGeckoAsset } from '../../src/externalservices/coingecko';
+import { brazeService } from '../../src/lib/braze';
+import { brazeAnalyticsTarget } from '../../src/lib/brazeConfig';
 import { Constants } from '../../src/lib/common/constants';
 import { Defaults } from '../../src/lib/common/defaults';
 import { Utils } from '../../src/lib/common/utils';
@@ -15,7 +17,7 @@ import { ExpressApp } from '../../src/lib/expressapp';
 import logger from '../../src/lib/logger';
 import { PriceAlertAnalytics } from '../../src/lib/pricealerts/analytics';
 import { PriceAlertDelivery, PriceAlertDeliveryPool } from '../../src/lib/pricealerts/delivery';
-import { priceAlertAnalyticsTarget, priceAlertOptions, validatePriceAlertBrazeSettings } from '../../src/lib/pricealerts/config';
+import { priceAlertOptions, validatePriceAlertBrazeSettings } from '../../src/lib/pricealerts/config';
 import type { PriceAlertOptions } from '../../src/lib/pricealerts/config';
 import { PriceAlertService } from '../../src/lib/pricealerts/service';
 import { PRICE_ALERT_COLLECTIONS, PRICE_ALERT_COOLDOWN_MS, PriceAlertStorage } from '../../src/lib/pricealerts/storage';
@@ -39,7 +41,7 @@ const sign = (message: string, privateKey = key) => Buffer.from(secp256k1.signat
 const owner = (privateKey = key) => hash(Buffer.from(publicKey(privateKey), 'hex')).toString('hex');
 const options = () => priceAlertOptions({ enabled: true, workerEnabled: true });
 const braze = validatePriceAlertBrazeSettings({ pushServerUrlBraze: 'https://braze.invalid/relay/', authorizationKeyBraze: 'push-key' });
-const tracking = priceAlertAnalyticsTarget({
+const tracking = brazeAnalyticsTarget({
   bwsTrackEventApi: 'https://events.invalid/analytics/', bwsTrackEventApiKey: 'events-key'
 });
 const asset = { assetKey: 'native:btc', coin: 'btc', providerId: 'bitcoin', name: 'Bitcoin', symbol: 'BTC' };
@@ -1117,7 +1119,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     const track = sinon.stub().callsFake((req, done) => done(null, { statusCode: 201 }, {
       message: 'success', events_processed: req.body.events.length
     }));
-    analytics.request = track as unknown as typeof analytics.request;
+    sinon.replace(brazeService, 'request', track as unknown as typeof brazeService.request);
     const sender = new PriceAlertDelivery(opts, braze);
     const push = sinon.stub().callsFake((_opts, done) => done(null, { statusCode: 201 }, { message: 'success' }));
     sender.request = push as unknown as typeof sender.request;
@@ -1169,7 +1171,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     const opts = options();
     const analytics = new PriceAlertAnalytics(tracking);
     const track = sinon.stub().throws(new Error('analytics unavailable for events-key'));
-    analytics.request = track as unknown as typeof analytics.request;
+    sinon.replace(brazeService, 'request', track as unknown as typeof brazeService.request);
     const warn = sinon.stub(logger, 'warn');
     const sender = new PriceAlertDelivery(opts, braze);
     const push = sinon.stub();
@@ -1195,10 +1197,31 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     expect(JSON.stringify(warn.firstCall.args)).not.to.match(/events-key|profile-/);
   });
 
+  it('completes polls while analytics HTTP is still pending and continues after partial acceptance', async () => {
+    const analytics = new PriceAlertAnalytics(tracking);
+    const http: sinon.SinonStub = sinon.stub(brazeService, 'request');
+    const warn = sinon.stub(logger, 'warn');
+    const sender = new PriceAlertDelivery(options(), braze);
+    const push = sinon.stub(sender, 'request').callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
+    const w = new PriceAlertWorker(db, provider, sender, options(), analytics);
+    for (const id of ['a', 'b']) {
+      await register(id); await rule(id);
+      expect(await w.poll()).to.equal('complete');
+    }
+    expect(push.callCount).to.equal(2);
+    expect(http.callCount).to.equal(1);
+    http.firstCall.args[1](null, { statusCode: 201 }, { message: 'success', events_processed: 0 });
+    await Promise.resolve();
+    expect(warn.callCount).to.equal(1);
+    expect(http.callCount).to.equal(2);
+    expect(http.getCalls().map(call => call.args[0].body.events[0].external_id)).to.deep.equal(['profile-a', 'profile-b']);
+    http.secondCall.args[1](null, { statusCode: 201 }, { message: 'success' });
+  });
+
   it('logs only non-identifying event properties when the analytics key is absent', async () => {
     const analytics = new PriceAlertAnalytics();
     const http = sinon.stub();
-    analytics.request = http as unknown as typeof analytics.request;
+    sinon.replace(brazeService, 'request', http as unknown as typeof brazeService.request);
     const token = { ...asset, symbol: 'USDC', coin: undefined };
     analytics.track({ rule: await rule(owner(), 'USD', 5, token), observation: observation(), externalUserId: 'private-profile' }, now);
     analytics.flush();

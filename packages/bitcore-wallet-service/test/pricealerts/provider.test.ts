@@ -5,9 +5,11 @@ import { expect } from 'chai';
 import sinon from 'sinon';
 import config from '../../src/config';
 import { CoinGeckoService, canonicalCoinGeckoAsset } from '../../src/externalservices/coingecko';
+import { brazeService } from '../../src/lib/braze';
+import { brazeAnalyticsTarget } from '../../src/lib/brazeConfig';
 import logger from '../../src/lib/logger';
 import { PriceAlertAnalytics } from '../../src/lib/pricealerts/analytics';
-import { priceAlertAnalyticsTarget, priceAlertOptions, validatePriceAlertBrazeSettings } from '../../src/lib/pricealerts/config';
+import { priceAlertOptions, validatePriceAlertBrazeSettings } from '../../src/lib/pricealerts/config';
 import { PriceAlertDelivery, priceAlertMessage } from '../../src/lib/pricealerts/delivery';
 import { PriceAlertService } from '../../src/lib/pricealerts/service';
 import { readPriceObservation } from '../../src/lib/pricealerts/worker';
@@ -200,7 +202,7 @@ describe('Price alert observation validation', () => {
 describe('Price alert Braze delivery', () => {
   const brazeDeviceId = 'da85e543-cfc3-4abe-a118-06c389bcca37';
   const braze = validatePriceAlertBrazeSettings({ pushServerUrlBraze: 'https://braze.invalid/', authorizationKeyBraze: 'secret' });
-  const tracking = priceAlertAnalyticsTarget({ bwsTrackEventApi: 'https://events.invalid', bwsTrackEventApiKey: 'track-key' });
+  const tracking = brazeAnalyticsTarget({ bwsTrackEventApi: 'https://events.invalid', bwsTrackEventApiKey: 'track-key' });
   const rule = {
     _id: 'rule', alertSetId: 'owner', enabled: true, createdAt: now, updatedAt: now, nextEligibleAt: 0,
     assetKey: `token:eth:${address}`, ...token, providerId: 'token', name: 'A & B', symbol: 'A+B', code: 'COP', thresholdPct: 5
@@ -215,20 +217,22 @@ describe('Price alert Braze delivery', () => {
   let log;
   beforeEach(() => { log = sinon.stub(logger, 'info'); });
   afterEach(() => sinon.restore());
-  it('drains analytics in bounded batches after a slow or failed request', () => {
+  it('drains analytics in bounded batches after a slow or failed request', async () => {
     const analytics = new PriceAlertAnalytics(tracking);
     const http = sinon.stub();
-    analytics.request = http as unknown as typeof analytics.request;
+    sinon.replace(brazeService, 'request', http as unknown as typeof brazeService.request);
     const warn = sinon.stub(logger, 'warn');
     for (let i = 0; i < 205; i++) {
       analytics.track({ rule, observation, externalUserId: 'user-' + i }, now);
     }
     analytics.flush();
     expect(http.callCount).to.equal(1);
-    expect(http.firstCall.args[0]).to.include({ url: 'https://events.invalid/users/track', followRedirect: false, timeout: 5000 });
+    expect(http.firstCall.args[0]).to.include({ url: 'https://events.invalid/users/track', followRedirect: false, timeout: 3000 });
     expect(http.firstCall.args[0].headers).to.deep.equal({ Authorization: 'Bearer track-key', 'Content-Type': 'application/json' });
     http.firstCall.args[1](new Error('request timed out'));
+    await Promise.resolve();
     http.secondCall.args[1](null, { statusCode: 201 }, { message: 'success', errors: [{ message: 'user-77' }] });
+    await Promise.resolve();
     http.thirdCall.args[1](null, { statusCode: 201 }, { message: 'success', events_processed: 55 });
     expect(http.getCalls().map(call => call.args[0].body.events.length)).to.deep.equal([75, 75, 55]);
     expect(warn.callCount).to.equal(2);
@@ -239,16 +243,17 @@ describe('Price alert Braze delivery', () => {
       properties: { coin: 'a+b', threshold_pct: 5, direction: 'down', pct_change: -6.12345, suppressed: false }
     });
   });
-  it('reports rejected and partially processed batches without retrying or exposing either key', () => {
+  it('reports rejected and partially processed batches without retrying or exposing either key', async () => {
     const analytics = new PriceAlertAnalytics(tracking);
     const http = sinon.stub();
-    analytics.request = http as unknown as typeof analytics.request;
+    sinon.replace(brazeService, 'request', http as unknown as typeof brazeService.request);
     const warn = sinon.stub(logger, 'warn');
     for (const [statusCode, body] of [[403, { message: 'invalid track-key' }], [200, { message: 'error' }],
       [201, { message: 'success', events_processed: 0 }], [201, { message: 'success' }]]) {
       analytics.track({ rule, observation, externalUserId: 'private-user' }, now);
       analytics.flush();
       http.lastCall.args[1](null, { statusCode, body });
+      await Promise.resolve();
     }
     expect(warn.callCount).to.equal(3);
     expect(JSON.stringify(warn.getCalls().map(call => call.args))).not.to.match(/private-user|track-key|push-key/);

@@ -104,11 +104,12 @@ Deployments that already configure both settings automatically enable price aler
 If either setting is missing or malformed, the worker logs events locally without user identifiers
 and continues sending pushes. An incomplete or invalid nonempty configuration produces a startup warning.
 
-The worker batches up to 75 events per [`/users/track` request](https://www.braze.com/docs/api/endpoints/user_data/post_user_track/).
+The shared BWS Braze tracking client sends up to 75 price alert events per [`/users/track` request](https://www.braze.com/docs/api/endpoints/user_data/post_user_track/).
 Each [event](https://www.braze.com/docs/api/objects_filters/event_object/) uses the registration's
 `external_id`, an ISO 8601 timestamp and `_update_existing_only: true` so analytics cannot create profiles.
 Braze Currents can forward these custom events to downstream analytics. Failed or partially accepted
-batches and queue overflow produce warnings. Tracking runs independently of push delivery, with no retries.
+batches and queue overflow produce warnings. Polls never wait for tracking HTTP responses. A partial
+response is logged without profile or event data and the batch is never replayed.
 The worker counts exceptions while recording or flushing events as `analytics_error` and continues
 processing other recipients and scheduling polls. Database errors still trigger the usual backoff.
 
@@ -118,7 +119,7 @@ Each event includes `coin`, `threshold_pct`, `direction`, signed `pct_change` an
   API acceptance. Liquid can still abort every device attempt if none match. Rejections and uncertain
   outcomes only appear in delivery logs.
 - The destination cooldown produces `suppressed=true` and `suppression_reason=rate_limit` for a blocked
-  rule. A qualifying rule with notifications disabled records `push_off` or `price_alerts_off` at most
+  rule. That rule retains its own 24-hour cooldown. A qualifying rule with notifications disabled records `push_off` or `price_alerts_off` at most
   once per rule per 24 hours. These preference checks leave the rule eligible immediately on resume.
   A worker recording a suppression rechecks delivery eligibility atomically. If another worker has
   already reserved the rule, the stale preference produces no additional event.

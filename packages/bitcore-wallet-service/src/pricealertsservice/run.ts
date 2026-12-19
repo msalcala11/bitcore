@@ -7,7 +7,8 @@ import { PriceAlertDelivery } from '../lib/pricealerts/delivery';
 import { PriceAlertWorker } from '../lib/pricealerts/worker';
 import { Storage } from '../lib/storage';
 import { connectPriceAlertStorage } from './connect';
-import type { BrazeAnalyticsTarget, PriceAlertBrazeTarget, PriceAlertOptions } from '../lib/pricealerts/config';
+import type { BrazeAnalyticsTarget } from '../lib/brazeConfig';
+import type { PriceAlertBrazeTarget, PriceAlertOptions } from '../lib/pricealerts/config';
 
 export async function startPriceAlertWorker(
   options: PriceAlertOptions, push: PriceAlertBrazeTarget, analytics?: BrazeAnalyticsTarget
