@@ -203,7 +203,7 @@ the app supplies a device ID. Previous profile-wide reservations expire via TTL.
 The worker uses BWS `Storage.connect()` and waits for the [three rule indexes and delivery TTL index](src/lib/pricealerts/storage.ts)
 before polling. Other services keep their usual startup behavior. Transient connection, server and index
 errors retry with exponential backoff from one second to one minute. Index retries reuse the connection.
-Invalid configuration, authentication failures, certificate failures and incompatible indexes stop startup.
+Invalid configuration, authentication failures, certificate or TLS protocol mismatches and incompatible indexes stop startup.
 
 ### Upgrading existing rules
 
@@ -230,7 +230,7 @@ percentage, rejects invalid observations and allows at most five minutes of age 
 of clock skew into the future. A failed price request skips its batch.
 
 Each qualifying market gets a turn of up to 100 candidates in rule ID order. Full pages get another
-turn in the same poll using the same quote, after the other markets. A cursor advances only after the
+turn in the same poll using the same quote, after the other markets. For normal batches the cursor advances only after the
 entire page is evaluated, wraps once at the original starting point and survives interrupted polls.
 An interrupted page can be read again. MongoDB excludes rules already on cooldown.
 
@@ -278,7 +278,9 @@ The 60-second minimum still applies.
 
 The worker fetches fresh prices and immediately sends the next qualifying alert alone as a recovery probe.
 It waits for Braze to accept that request before resuming batching. A failed probe starts
-another pause. The worker remembers each rejected rule and profile/device/asset tuple
+another pause. While probing, it evaluates candidates in ID order and advances through the
+single submitted probe, even on rejection. A persistently rejected recipient cannot monopolize
+recovery. The worker remembers each rejected rule and profile/device/asset tuple
 until the poll ends, even across identity, fiat and threshold changes. A released rule can qualify on a later poll
 using a fresh quote and the current settings.
 The worker never replays the old message. Restarting a worker clears its in-memory circuit breaker.

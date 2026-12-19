@@ -515,12 +515,14 @@ describe('Price alert MongoDB startup', () => {
   });
 
   for (const message of ['self-signed certificate', 'unable to verify the first certificate',
-    'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'authentication failed']) {
+    'ERR_TLS_CERT_ALTNAME_INVALID', 'CERT_HAS_EXPIRED', 'authentication failed',
+    'SSL routines:ssl3_read_bytes:tlsv1 alert protocol version', 'SSL routines:tls_early_post_process_client_hello:unsupported protocol',
+    'SSL routines:ssl3_get_record:wrong version number']) {
     it(`stops immediately on a wrapped ${message}`, () => {
       const clock = sandbox.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       const warn = sandbox.stub(logger, 'warn');
       const storage = new Storage();
-      const error = new MongoNetworkError(message);
+      const error = new MongoNetworkError(new Error(message));
       const failure = Object.assign(new MongoServerSelectionError('selection failed'), { reason: { error } });
       const connect = sandbox.stub(storage, 'connect').callsArgWith(1, failure);
       const ready = sandbox.spy();

@@ -204,17 +204,17 @@ export class PriceAlertWorker {
       return;
     }
     const trigger = { rule, observation, externalUserId: registration.externalUserId, brazeDeviceId };
-    const key = destination(trigger);
-    if (this.rejectedThisPoll.has(key)) {
-      skip('already_rejected');
-      return;
-    }
     if (!registration.priceAlertsEnabled || !registration.pushEnabled) {
       skip(registration.priceAlertsEnabled ? 'push_ineligible' : 'paused');
       if (await this.storage.markSuppressed(rule, now)) {
         const reason = registration.priceAlertsEnabled ? 'push_off' : 'price_alerts_off';
         this.tryAnalytics(skip, () => this.analytics.track(trigger, now, reason));
       }
+      return;
+    }
+    const key = destination(trigger);
+    if (this.rejectedThisPoll.has(key)) {
+      skip('already_rejected');
       return;
     }
     const reservationId = randomUUID();
@@ -248,19 +248,23 @@ export class PriceAlertWorker {
     return reserved;
   }
 
-  // A full page gets another turn. Interrupted pages keep their previous cursor.
+  // A full page gets another turn. Interrupted grouped pages keep their previous cursor.
   private async scanPage(scan: MarketScan, skip: Skip): Promise<boolean> {
     const { key, observation, start } = scan;
     const stale = () => Date.now() - observation.observedAt > MAX_SOURCE_AGE_MS;
     if (stale()) { skip('stale_during_scan'); return false; }
     const rules = await this.storage.candidates(observation, Date.now(), this.positions.get(key),
       scan.wrapped ? start : undefined, PAGE_SIZE, this.options.thresholds);
-    const groups = groupBy(rules, rule => JSON.stringify(messageData(rule, observation)));
-    for (const group of Object.values(groups)) {
-      if (!renderedMessages(group[0], observation, Number.MAX_SAFE_INTEGER, this.options)) {
-        skip('oversized_payload');
-        continue;
-      }
+    // Probe in ID order so even a rejected probe can advance past a contiguous prefix.
+    const probe = this.circuit.needsProbe;
+    const groups = probe ? [rules] : Object.values(groupBy(rules, rule => JSON.stringify(messageData(rule, observation))));
+    const fits = (rule: PriceAlertRule) => {
+      if (renderedMessages(rule, observation, Number.MAX_SAFE_INTEGER, this.options)) return true;
+      skip('oversized_payload');
+      return false;
+    };
+    for (const group of groups) {
+      if (!probe && !fits(group[0])) continue;
       let index = 0;
       while (index < group.length) {
         if (this.inFlight.size >= MAX_IN_FLIGHT) await Promise.race(this.inFlight);
@@ -269,12 +273,12 @@ export class PriceAlertWorker {
         const registrations = await this.storage.registrationsForRules(candidates);
         const bySet = new Map(registrations.map(reg => [priceAlertSetForOwner(reg._id), reg]));
         const batch: PriceAlertTrigger[] = [];
-        const probe = this.circuit.needsProbe;
         try {
           for (const rule of candidates) {
             if (this.blocked || stale()) break;
-            const trigger = await this.reserveForDelivery(rule, bySet.get(rule.alertSetId), observation, Date.now(), skip);
             index++;
+            if (probe && !fits(rule)) continue;
+            const trigger = await this.reserveForDelivery(rule, bySet.get(rule.alertSetId), observation, Date.now(), skip);
             if (trigger) batch.push(trigger);
             if (probe && trigger) break;
           }
@@ -290,7 +294,11 @@ export class PriceAlertWorker {
         if (!batch.length) continue;
         const job = this.deliver(batch, Date.now(), skip).finally(() => this.inFlight.delete(job));
         this.inFlight.add(job);
-        if (probe) await job;
+        if (probe) {
+          await job;
+          this.positions.set(key, batch[0].rule._id);
+          return !this.blocked;
+        }
       }
     }
     if (rules.length === PAGE_SIZE) {

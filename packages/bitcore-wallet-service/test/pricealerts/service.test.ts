@@ -1535,6 +1535,22 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         expect(track.getCalls().map(call => call.args[2])).to.have.members([undefined, 'rate_limit']);
       });
 
+      it('records a paused identity even after another identity was rejected at the same destination', async () => {
+        await register('a', registerBody);
+        await register('b', { ...registerBody, pushEnabled: false });
+        await rule('a', 'EUR', 5);
+        await rule('b', 'USD', 10);
+        prices.callsFake(async () => ({ bitcoin: { ...market().bitcoin, eur: 90, eur_24h_change: -8 } }));
+        const { w, http, releaseAll, track } = holdPushes();
+        releaseAll();
+        http.onFirstCall().callsArgWith(1, null, { statusCode: 400 });
+        expect(await w.poll()).to.equal('complete');
+        expect(http.callCount).to.equal(1);
+        expect(track.callCount).to.equal(1);
+        expect(track.firstCall.args[2]).to.equal('push_off');
+        expect(await db.getRule('b', asset.assetKey)).to.include({ lastSuppressedAt: now, nextEligibleAt: 0 });
+      });
+
       it('keeps a suppressed rule and an existing reservation out of unsent batch cleanup', async () => {
         await seed([4]);
         const rows = await db.candidates({ ...observation(), providerId: 'market000' }, now, undefined, undefined, 4);
@@ -1856,6 +1872,34 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         expect(await w.poll()).to.equal('error');
         expect(http.callCount).to.equal(1);
         expect(await w.poll()).to.equal('paused');
+      });
+
+      it('moves past a rejected recovery probe in ID order and revisits it after a healthy probe', async () => {
+        await seed([4]);
+        const rows = await pauseRange(4, 0, 1);
+        const profile = (i: number) => 'profile-' + rows[i].alertSetId;
+        // The first active rule is rejected persistently. A different threshold
+        // interleaves the next healthy rule with the paused and rejected group.
+        await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES)
+          .updateOne({ _id: rows[2]._id }, { $set: { thresholdPct: 10 } });
+        const { w, http } = holdPushes();
+        http.callsFake((request, cb) => {
+          const ids = request.body.external_user_ids;
+          const statusCode = http.callCount === 1 ? 429 : ids.includes(profile(1)) ? 400 : 201;
+          cb(null, { statusCode }, { message: statusCode === 201 ? 'success' : 'rejected' });
+        });
+        expect(await w.poll()).to.equal('paused');
+        clock.tick(60_000);
+        expect(await w.poll()).to.equal('paused');
+        expect(http.secondCall.args[0].body.external_user_ids).to.deep.equal([profile(1)]);
+        clock.tick(60_000);
+        expect(await w.poll()).to.equal('complete');
+        expect(http.thirdCall.args[0].body.external_user_ids).to.deep.equal([profile(2)]);
+        expect(http.getCalls().slice(2).flatMap(call => call.args[0].body.external_user_ids))
+          .to.deep.equal([profile(2), profile(3), profile(1)]);
+        for (const i of [0, 1]) expect((await db.getRule(rows[i].alertSetId, 'market000')).nextEligibleAt).to.equal(0);
+        for (const i of [2, 3]) expect((await db.getRule(rows[i].alertSetId, 'market000')).nextEligibleAt)
+          .to.equal(Date.now() + PRICE_ALERT_COOLDOWN_MS);
       });
 
       it('uses one fresh alert to probe, pauses on a failed probe and refreshes preferences after recovery', async () => {

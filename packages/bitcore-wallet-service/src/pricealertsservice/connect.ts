@@ -19,8 +19,9 @@ function retryReason(err: ConnectionError): string | undefined {
   if (cause.code === 64 && cause.errInfo?.wtimeout === true) return 'index write concern timeout';
   if (transientCodes.has(cause.code)) return String(cause.code);
   // Driver 3.x sometimes wraps TLS or auth failures as generic network errors.
-  if (typeof cause.code === 'number' || /certificate|CERT_|_CERT|ERR_TLS|ERR_SSL|authentication failed/i.test(
-    `${cause.code ?? ''} ${cause.message}`)) return;
+  const detail = `${cause.code ?? ''} ${cause.message}`;
+  if (typeof cause.code === 'number' || /certificate|CERT_|_CERT|ERR_TLS|ERR_SSL|authentication failed/i.test(detail)) return;
+  if (/SSL routines:.*(alert protocol version|unsupported protocol|wrong version number)/i.test(detail)) return;
   if (cause instanceof MongoNetworkError) return 'MongoDB network error';
   if (cause instanceof MongoTimeoutError) return 'MongoDB connection timeout';
 }
