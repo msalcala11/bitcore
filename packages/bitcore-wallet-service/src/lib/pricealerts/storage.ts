@@ -194,6 +194,10 @@ export class PriceAlertStorage {
     checkAcknowledgement(await this.deliveries.updateMany({ $or: destinations }, {
       $set: { expiresAt: new Date(0) }, $unset: { reservationId: '' }
     }));
+    await this.releaseRules(batch);
+  }
+
+  async releaseRules(batch: Pick<PriceAlertTrigger, 'rule' | 'reservationId'>[]) {
     const rules = batch.map(({ rule, reservationId }) => ({ _id: rule._id, reservationId }));
     checkAcknowledgement(await this.rules.updateMany({ $or: rules }, {
       $set: { nextEligibleAt: 0 }, $unset: { reservationId: '' }

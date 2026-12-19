@@ -1,6 +1,5 @@
+import { pick } from 'lodash';
 import { brazeEndpoint, validBrazeKey } from '../brazeConfig';
-
-export const MAX_BRAZE_BATCH_SIZE = 50;
 
 export const PRICE_ALERT_DEFAULTS = {
   enabled: true,
@@ -13,21 +12,7 @@ export const PRICE_ALERT_DEFAULTS = {
   androidMessageVariationId: ''
 };
 
-const WORKER_LIMITS = {
-  maxSourceAgeMs: 300000,
-  coinGeckoBatchSize: 100,
-  brazeTimeoutMs: 10000,
-  brazeConcurrency: 4,
-  brazeBatchSize: MAX_BRAZE_BATCH_SIZE,
-  brazeBatchWaitMs: 1000,
-  brazeFailureThreshold: 5,
-  brazeRecoveryDelayMs: 60000,
-  maxReservationsPerMarket: 48,
-  maxCandidatesPerMarket: 100,
-  maxOutstandingDeliveries: 200
-};
-
-export type PriceAlertOptions = typeof PRICE_ALERT_DEFAULTS & typeof WORKER_LIMITS;
+export type PriceAlertOptions = typeof PRICE_ALERT_DEFAULTS;
 
 export interface PriceAlertBrazeTarget {
   readonly messagesSendUrl: string;
@@ -50,7 +35,7 @@ export function validatePriceAlertCoinGeckoSettings(settings?: { api?: unknown; 
 
 export function validatePriceAlertBrazeSettings(
   settings?: { pushServerUrlBraze?: unknown; authorizationKeyBraze?: unknown },
-  options: typeof PRICE_ALERT_DEFAULTS = PRICE_ALERT_DEFAULTS
+  options: PriceAlertOptions = PRICE_ALERT_DEFAULTS
 ): PriceAlertBrazeTarget {
   const messagesSendUrl = brazeEndpoint(settings?.pushServerUrlBraze, 'messages/send');
   if (!messagesSendUrl) {
@@ -72,8 +57,8 @@ export function validatePriceAlertBrazeSettings(
   return { messagesSendUrl, authorization: 'Bearer ' + key };
 }
 
-export function priceAlertOptions(opts: Partial<typeof PRICE_ALERT_DEFAULTS> = {}): PriceAlertOptions {
-  const result = { ...PRICE_ALERT_DEFAULTS, ...opts, ...WORKER_LIMITS };
+export function priceAlertOptions(opts: Partial<PriceAlertOptions> = {}): PriceAlertOptions {
+  const result = { ...PRICE_ALERT_DEFAULTS, ...pick(opts, Object.keys(PRICE_ALERT_DEFAULTS)) };
   const thresholds = Array.isArray(result.thresholds) ? [...new Set(result.thresholds)] : [];
   if (!thresholds.length || thresholds.some(value => !Number.isFinite(value) || value <= 0)) {
     throw new Error('priceAlertsOpts.thresholds must be a nonempty array of positive finite percentages');

@@ -63,7 +63,8 @@ BWS is composed of 7 separate services
 - **Email Service**: emailservice/emailservice.ts
 - **Push Notification Service**: pushnotificationservice/pushnotificationservice.ts
 - **Fiat Rate Service**: fiatrateservice/fiatrateservice.ts
-- **Price Alerts Service**: pricealertsservice/pricealertsservice.ts
+- **Price Alerts Service** runs `pricealertsservice/pricealertsservice.ts`. Use one active worker. Set
+  `priceAlertsOpts.workerEnabled` to `false` for API-only instances. See [configuration and rollout](PRICE_ALERTS.md#configuration-and-rollout).
 
 ### Configure MongoDB
 

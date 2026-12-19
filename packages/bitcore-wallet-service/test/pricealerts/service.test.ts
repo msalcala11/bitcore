@@ -16,7 +16,7 @@ import { Utils } from '../../src/lib/common/utils';
 import { ExpressApp } from '../../src/lib/expressapp';
 import logger from '../../src/lib/logger';
 import { PriceAlertAnalytics } from '../../src/lib/pricealerts/analytics';
-import { PriceAlertDelivery, PriceAlertDeliveryPool } from '../../src/lib/pricealerts/delivery';
+import { PriceAlertDelivery } from '../../src/lib/pricealerts/delivery';
 import { priceAlertOptions, validatePriceAlertBrazeSettings } from '../../src/lib/pricealerts/config';
 import type { PriceAlertOptions } from '../../src/lib/pricealerts/config';
 import { PriceAlertService } from '../../src/lib/pricealerts/service';
@@ -116,9 +116,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     service = new PriceAlertService(db, provider, options());
     sent = [];
     delivery = {
-      send: sinon.stub().callsFake(async items => { sent.push(...items); }),
-      // The storage tests observe the exact reservation order, one recipient at a time.
-      createPool: () => new PriceAlertDeliveryPool({ ...options(), brazeBatchSize: 1 }, delivery.send)
+      sendBatch: sinon.stub().callsFake(async items => { sent.push(...items); return 'accepted'; })
     };
   });
   afterEach(() => {
@@ -852,7 +850,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     reserve.onCall(0).callsFake(original); reserve.onCall(1).rejects(new Error('write concern timeout'));
     await worker().poll();
     expect(reserve.callCount).to.equal(2);
-    expect(sent.length).to.equal(1);
+    expect(sent).to.be.empty;
+    expect((await db.getRule(reserve.firstCall.args[0].alertSetId, asset.assetKey)).nextEligibleAt).to.equal(0);
   });
   it('fails closed on an unacknowledged or uncertain Mongo reservation result', async () => {
     const stored = await rule();
@@ -889,30 +888,30 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     const result = await uncertain.markSuppressed(await rule(), now).catch(err => err);
     expect(result).to.be.instanceOf(Error);
   });
-  it('continues past paused prefixes and reaches rules beyond a reservation bound in one poll', async () => {
+  it('continues past paused prefixes and reaches rules after a long paused prefix in one poll', async () => {
     for (let i = 0; i < 9; i++) { await register('owner' + i); await rule('owner' + i); }
     const sorted = await db.candidates(observation(), now, undefined, undefined, 20);
     for (const item of sorted.slice(0, 6)) await db.saveRegistration(item.alertSetId, { priceAlertsEnabled: false });
-    const w = worker(); w.pageSize = 2; w.maxReservationsPerMarket = 1;
+    const w = worker();
     await w.poll();
     expect(sent.map(item => item.rule._id)).to.deep.equal(sorted.slice(6).map(item => item._id));
     expect(prices.callCount).to.equal(1);
   });
   it('retains the unprocessed next candidate when data goes stale between pages', async () => {
-    for (let i = 0; i < 5; i++) { await register('owner' + i); await rule('owner' + i); }
-    const sorted = await db.candidates(observation(), now, undefined, undefined, 20);
-    for (const item of sorted.slice(0, 4)) await db.saveRegistration(item.alertSetId, { priceAlertsEnabled: false });
+    for (let i = 0; i < 101; i++) { await register('owner' + i); await rule('owner' + i); }
+    const sorted = await db.candidates(observation(), now, undefined, undefined, 101);
+    for (const item of sorted.slice(0, 100)) await db.saveRegistration(item.alertSetId, { priceAlertsEnabled: false });
     const original = db.registrationsForRules.bind(db);
     let pages = 0;
     sinon.stub(db, 'registrationsForRules').callsFake(async rules => {
       if (++pages === 3) clock.tick(300001);
       return original(rules);
     });
-    const w = worker(); w.pageSize = 2; w.maxReservationsPerMarket = 1;
+    const w = worker();
     await w.poll(); expect(sent.length).to.equal(0);
-    expect((await db.getRule(sorted[4].alertSetId, asset.assetKey)).nextEligibleAt).to.equal(0);
+    expect((await db.getRule(sorted[100].alertSetId, asset.assetKey)).nextEligibleAt).to.equal(0);
     await w.poll(); expect(sent.length).to.equal(1);
-    expect(sent[0].rule._id).to.equal(sorted[4]._id);
+    expect(sent[0].rule._id).to.equal(sorted[100]._id);
   });
   it('a network timeout consumes cooldown without retry', async () => {
     await register(); await rule();
@@ -925,18 +924,18 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     expect((await db.getRule(owner(), asset.assetKey)).nextEligibleAt).to.equal(now + PRICE_ALERT_COOLDOWN_MS);
   });
   it('skips timeout and 429 batches, continues healthy batches with two in flight', async () => {
-    for (let i = 0; i < 4; i++) {
-      await register('owner' + i); await rule('owner' + i, 'USD', 5, { ...asset, assetKey: 'asset' + i, providerId: 'market' + i });
+    for (let i = 0; i < 301; i++) {
+      await register('owner' + i); await rule('owner' + i, 'USD', 5, { ...asset, assetKey: 'asset' + i, providerId: 'market' + String(i).padStart(3, '0') });
     }
     let inflight = 0; let maximum = 0;
     prices.callsFake(async ids => {
       inflight++; maximum = Math.max(inflight, maximum);
       await new Promise(resolveWait => setImmediate(resolveWait)); inflight--;
-      if (ids[0] === 'market0') throw { statusCode: 429 };
-      if (ids[0] === 'market1') throw { code: 'ETIMEDOUT' };
+      if (ids[0] === 'market000') throw { statusCode: 429 };
+      if (ids[0] === 'market100') throw { code: 'ETIMEDOUT' };
       return { [ids[0]]: market().bitcoin };
     });
-    await new PriceAlertWorker(db, provider, delivery, { ...options(), coinGeckoBatchSize: 1 }).poll();
+    await new PriceAlertWorker(db, provider, delivery, options()).poll();
     expect(maximum).to.equal(2); expect(prices.callCount).to.equal(4); expect(sent.length).to.equal(2);
   });
   it('does no work with either switch off and keeps a disabled daemon idle', async () => {
@@ -1031,14 +1030,21 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     expect((await collection.indexes()).some(i => i.key.expiresAt === 1 && i.expireAfterSeconds === 0)).to.equal(true);
   });
 
-  it('fails closed on uncertain destination writes and still sends earlier winners', async () => {
+  it('fails closed on uncertain destination writes and releases only confirmed writes', async () => {
     for (const id of ['a', 'b', 'c']) { await register(id); await rule(id); }
+    const release = sinon.spy(db, 'releaseReservations');
+    const rules = sinon.spy(db, 'releaseRules');
     const reserve = sinon.stub(db, 'reserveDestination');
     reserve.onFirstCall().resolves(true);
     reserve.onSecondCall().rejects(new Error('ambiguous result'));
     expect(await worker().poll()).to.equal('error');
     expect(reserve.callCount).to.equal(2);
-    expect(sent).to.have.length(1);
+    expect(sent).to.be.empty;
+    expect(release.calledOnce).to.equal(true);
+    expect(release.firstCall.args[0].map(item => item.reservationId)).to.deep.equal([reserve.firstCall.args[4]]);
+    expect(rules.getCalls().flatMap(c => c.args[0].map(item => item.reservationId))).to.have.members(
+      [reserve.firstCall.args[4], reserve.secondCall.args[4]]);
+    expect(await db.candidates(observation(), now, undefined, undefined, 3)).to.have.length(3);
     const collection = { updateOne: sinon.stub().resolves({ result: { ok: 1 } }) };
     const uncertain = new Storage({ db: { collection: () => collection } as any }).priceAlerts;
     const failure = await uncertain.reserveDestination('a', device, 'native:btc', now, randomUUID()).catch(err => err);
@@ -1243,17 +1249,17 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
   });
 
   it('retains and sends prior reservations when the next page goes stale', async () => {
-    for (let i = 0; i < 3; i++) { await register('owner' + i); await rule('owner' + i); }
+    for (let i = 0; i < 101; i++) { await register('owner' + i); await rule('owner' + i); }
     const original = db.registrationsForRules.bind(db);
     let pages = 0;
     sinon.stub(db, 'registrationsForRules').callsFake(async rules => {
-      if (++pages === 2) clock.tick(300001);
+      if (++pages === 3) clock.tick(300001);
       return original(rules);
     });
-    const w = worker(); w.pageSize = 1;
-    await w.poll(); expect(sent.length).to.equal(1);
-    expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES).countDocuments({ nextEligibleAt: now + PRICE_ALERT_COOLDOWN_MS })).to.equal(1);
-    await w.poll(); expect(sent.length).to.equal(3);
+    const w = worker();
+    await w.poll(); expect(sent.length).to.equal(100);
+    expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES).countDocuments({ nextEligibleAt: now + PRICE_ALERT_COOLDOWN_MS })).to.equal(100);
+    await w.poll(); expect(sent.length).to.equal(101);
   });
 
   it('a reservation made before an abrupt process exit is never recovered or released', async () => {
@@ -1308,11 +1314,9 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       return rows;
     }
 
-    // Hold the actual sender's HTTP callbacks. A destination claim resolves before the
-    // next event-loop turn, so the worker has enqueued it when the test resumes.
-    function holdPushes(overrides = {}) {
-      // Default to individual callbacks for tests that release one delivery slot at a time.
-      const opts = { ...options(), brazeBatchSize: 1, ...overrides };
+    // Hold the real sender's HTTP callbacks until each test supplies a result.
+    function holdPushes() {
+      const opts = options();
       const sender = new PriceAlertDelivery(opts, braze);
       const pending: Array<(statusCode?: number, headers?: Record<string, string>) => void> = [];
       let hold = true;
@@ -1344,9 +1348,45 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     }
 
     describe('batched device delivery', () => {
+      it('skips irreducibly oversized messages before reserving and still submits other assets', async () => {
+        await register(); await rule();
+        await rule(owner(), 'USD', 5, { ...asset, assetKey: 'huge', coin: undefined, symbol: '🪙'.repeat(800) });
+        const reserve = sinon.spy(db, 'reserve');
+        const { w, http, claims, releaseAll } = holdPushes();
+        releaseAll();
+        expect(await w.poll()).to.equal('complete');
+        expect(http.callCount).to.equal(1);
+        expect(reserve.callCount).to.equal(1);
+        expect(claims.callCount).to.equal(1);
+        expect((await db.getRule(owner(), 'huge')).nextEligibleAt).to.equal(0);
+        expect((logger.info as sinon.SinonStub).lastCall.args[1]).to.deep.equal({ oversized_payload: 1 });
+      });
+
+      it('separates contracts, display names and thresholds within the same pricing market', async () => {
+        const address = '0x' + 'a'.repeat(40);
+        const variants = [['eth', 'USD Coin', 5], ['eth', 'USD Coin', 10], ['eth', 'USDC', 5], ['matic', 'USD Coin', 5]] as const;
+        for (const [i, [chain, name, threshold]] of variants.entries()) {
+          await register(String(i));
+          await rule(String(i), 'USD', threshold, {
+            ...asset, ...canonicalCoinGeckoAsset({ chain, tokenAddress: address }), coin: undefined, symbol: 'USDC', name
+          });
+        }
+        const { w, http, releaseAll } = holdPushes();
+        releaseAll();
+        expect(await w.poll()).to.equal('complete');
+        expect(prices.callCount).to.equal(1);
+        expect(http.callCount).to.equal(4);
+        for (const call of http.getCalls()) {
+          const { external_user_ids, messages } = call.args[0].body;
+          const [chain, name, thresholdPct] = variants[Number(external_user_ids[0].slice(-1))];
+          expect(messages.android_push.extra).to.include({ chain, name, thresholdPct, tokenAddress: address });
+          expect(new URL(messages.apple_push.custom_uri).searchParams.get('chain')).to.equal(chain);
+        }
+      });
+
       it('tracks the remaining recipients when the first event in an accepted batch throws', async () => {
         await seed([3]);
-        const opts = { ...options(), brazeBatchWaitMs: 60_000 };
+        const opts = options();
         const sender = new PriceAlertDelivery(opts, braze);
         const http = sinon.stub().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
         sender.request = http as unknown as typeof sender.request;
@@ -1363,9 +1403,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
 
       it('fills four 50-pair requests across market turns and preserves per-device cooldowns and analytics', async () => {
         await seed([205]);
-        const { w, http, claims, pending, afterClaim, releaseAll, track, flush } = holdPushes({
-          brazeBatchSize: options().brazeBatchSize, brazeBatchWaitMs: 60_000
-        });
+        const { w, http, claims, pending, afterClaim, releaseAll, track, flush } = holdPushes();
         const full = afterClaim(200);
         const polling = w.poll();
         try {
@@ -1401,7 +1439,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
           await register(id, { ...registerBody, brazeDeviceId });
           await rule(id);
         }
-        const { w, http, track, releaseAll } = holdPushes({ brazeBatchSize: 50 });
+        const { w, http, track, releaseAll } = holdPushes();
         releaseAll();
         expect(await w.poll()).to.equal('complete');
         expect(http.callCount).to.equal(1);
@@ -1418,22 +1456,22 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       });
 
       it('counts failed requests, probes with exactly one device and resumes batching after acceptance', async () => {
-        await seed([25]);
-        const { w, http, track, claims, afterClaim, releaseAll } = holdPushes({ brazeBatchSize: 3 });
+        await seed([260]);
+        const { w, http, track, claims, afterClaim, releaseAll } = holdPushes();
         for (let i = 0; i < 6; i++) http.onCall(i).callsArgWith(1, null, { statusCode: 503 });
         expect(await w.poll()).to.equal('paused');
         expect(http.callCount).to.equal(5);
-        expect(claims.callCount).to.equal(15);
+        expect(claims.callCount).to.equal(250);
         clock.tick(60_000);
         expect(await w.poll()).to.equal('paused');
-        expect(claims.callCount).to.equal(16);
+        expect(claims.callCount).to.equal(251);
         expect(track.called).to.equal(false);
         clock.tick(60_000);
-        const probe = afterClaim(17);
+        const probe = afterClaim(252);
         const polling = w.poll();
         try {
           await probe;
-          expect(claims.callCount).to.equal(17);
+          expect(claims.callCount).to.equal(252);
           expect(http.callCount).to.equal(7);
           expect(http.lastCall.args[0].body.external_user_ids).to.have.length(1);
         } finally {
@@ -1442,51 +1480,109 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         }
         expect(await polling).to.equal('complete');
         const profiles = http.getCalls().map(call => call.args[0].body.external_user_ids);
-        expect(profiles.map(ids => ids.length)).to.deep.equal([3, 3, 3, 3, 3, 1, 1, 3, 3, 2]);
-        expect(new Set(profiles.flat()).size).to.equal(25);
+        expect(profiles.map(ids => ids.length)).to.deep.equal([50, 50, 50, 50, 50, 1, 1, 8]);
+        expect(new Set(profiles.flat()).size).to.equal(260);
         expect(track.callCount).to.equal(9);
       });
 
-      it('flushes a partial batch when the next reservation fails', async () => {
+      it('cancels all 47 unsent recipients when reservation 48 fails', async () => {
         await seed([50]);
         const original = db.reserve.bind(db);
         const reserve = sinon.stub(db, 'reserve').callsFake(original);
         reserve.onCall(47).rejects(new Error('reservation write failed'));
-        const { w, http, track, claims, releaseAll } = holdPushes({ brazeBatchSize: 50, brazeBatchWaitMs: 60_000 });
+        const { w, http, track, claims, releaseAll } = holdPushes();
         releaseAll();
         expect(await w.poll()).to.equal('error');
         expect(reserve.callCount).to.equal(48);
-        expect(http.callCount).to.equal(1);
-        expect(http.firstCall.args[0].body.external_user_ids).to.deep.equal(claims.getCalls().map(call => call.args[0]));
-        expect(track.callCount).to.equal(47);
+        expect(claims.callCount).to.equal(47);
+        expect(http.called || track.called).to.equal(false);
+        expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES).countDocuments({ nextEligibleAt: 0 })).to.equal(50);
+        expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES)
+          .countDocuments({ expiresAt: { $gt: new Date(now) } })).to.equal(0);
+        expect(await w.poll()).to.equal('complete');
+        expect(http.firstCall.args[0].body.external_user_ids).to.have.length(50);
       });
     });
 
     describe('cooldown recovery', () => {
+      it('defers a rejected EUR destination across identities and thresholds until the next poll', async () => {
+        await register('a', registerBody);
+        await register('b', { ...registerBody, brazeDeviceId: device.toUpperCase() });
+        await rule('a', 'EUR', 5);
+        await rule('b', 'USD', 10);
+        prices.callsFake(async () => ({ bitcoin: { ...market().bitcoin, eur: 90, eur_24h_change: -8 } }));
+        const { w, http, releaseAll, track } = holdPushes();
+        releaseAll();
+        http.onFirstCall().callsArgWith(1, null, { statusCode: 400 });
+        const release = db.releaseReservations.bind(db);
+        const released = new Promise<void>(resolve => {
+          sinon.stub(db, 'releaseReservations').callsFake(async batch => { await release(batch); resolve(); });
+        });
+        const read = db.candidates.bind(db);
+        sinon.stub(db, 'candidates').callsFake(async (...args) => {
+          if (args[0].code === 'USD') await released;
+          return read(...args);
+        });
+        expect(await w.poll()).to.equal('complete');
+        expect(http.callCount).to.equal(1);
+        expect(http.firstCall.args[0].body.messages.android_push.extra.code).to.equal('EUR');
+        expect(track.called).to.equal(false);
+        for (const id of ['a', 'b']) expect((await db.getRule(id, asset.assetKey)).nextEligibleAt).to.equal(0);
+        clock.tick(60_000);
+        expect(await w.poll()).to.equal('complete');
+        expect(http.callCount).to.equal(2);
+        expect(http.lastCall.args[0].body.messages.android_push.extra.code).to.equal('USD');
+        expect(track.getCalls().map(call => call.args[2])).to.have.members([undefined, 'rate_limit']);
+      });
+
+      it('keeps a suppressed rule and an existing reservation out of unsent batch cleanup', async () => {
+        await seed([4]);
+        const rows = await db.candidates({ ...observation(), providerId: 'market000' }, now, undefined, undefined, 4);
+        const blocked = await db.getRegistration(rows[0].alertSetId);
+        await db.reserveDestination(blocked.externalUserId, blocked.brazeDeviceId, 'market000', now, 'other-worker');
+        const claim = db.reserve.bind(db);
+        const reserve = sinon.stub(db, 'reserve').callsFake(claim);
+        reserve.onSecondCall().callsFake(async (rule, observation, at) => {
+          await claim(rule, observation, at, 'independent-claim');
+          return false;
+        });
+        reserve.onCall(3).rejects(new Error('reservation interrupted'));
+        const { w, http, track } = holdPushes();
+        expect(await w.poll()).to.equal('error');
+        expect(http.called).to.equal(false);
+        expect(track.calledOnce).to.equal(true);
+        expect(track.firstCall.args[2]).to.equal('rate_limit');
+        expect((await db.getRule(rows[0].alertSetId, 'market000')).nextEligibleAt).to.equal(now + PRICE_ALERT_COOLDOWN_MS);
+        expect((await db.getRule(rows[1].alertSetId, 'market000')).reservationId).to.equal('independent-claim');
+        for (const row of rows.slice(2)) expect((await db.getRule(row.alertSetId, 'market000')).nextEligibleAt).to.equal(0);
+        expect(await db.reserveDestination(blocked.externalUserId, blocked.brazeDeviceId, 'market000', now, randomUUID())).to.equal(false);
+      });
+
       it('defers rejected rules moved to a later currency market until the next poll', async () => {
         for (const id of ['a', 'b', 'other']) {
           await register(id);
           await rule(id, id === 'other' ? 'USD' : 'EUR');
         }
         prices.callsFake(async () => ({ bitcoin: { ...market().bitcoin, eur: 90, eur_24h_change: 8 } }));
-        const { w, http, claims, pending, afterClaim, releaseAll, track } = holdPushes({
-          brazeBatchSize: 2, brazeBatchWaitMs: 60_000, maxOutstandingDeliveries: 2, maxCandidatesPerMarket: 2
+        const { w, http, claims, releaseAll, track } = holdPushes();
+        releaseAll();
+        http.onFirstCall().callsArgWith(1, null, { statusCode: 400 });
+        const release = db.releaseReservations.bind(db);
+        const rejected = new Promise<void>(resolve => {
+          sinon.stub(db, 'releaseReservations').callsFake(async batch => {
+            await rule('a', 'USD');
+            await rule('b', 'USD');
+            await release(batch);
+            resolve();
+          });
         });
-        w.pageSize = 1;
-        // Keep the USD scan waiting for the EUR batch to release both delivery slots.
-        const ready = afterClaim(2);
-        const polling = w.poll();
-        try {
-          await ready;
-          expect(http.firstCall.args[0].body.messages.apple_push.extra.code).to.equal('EUR');
-          await rule('a', 'USD');
-          await rule('b', 'USD');
-          pending.shift()(400);
-        } finally {
-          releaseAll();
-          await polling;
-        }
-        expect(await polling).to.equal('complete');
+        const read = db.candidates.bind(db);
+        sinon.stub(db, 'candidates').callsFake(async (...args) => {
+          if (args[0].code === 'USD') await rejected;
+          return read(...args);
+        });
+        expect(await w.poll()).to.equal('complete');
+        expect(http.firstCall.args[0].body.messages.apple_push.extra.code).to.equal('EUR');
         expect(prices.callCount).to.equal(1);
         expect(claims.callCount).to.equal(3);
         expect(http.callCount).to.equal(2);
@@ -1503,8 +1599,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       });
 
       it('retries only the rejected batch and protects later claims with the same timestamp and quote', async () => {
-        await seed([6]);
-        const { w, http, track, releaseAll } = holdPushes({ brazeBatchSize: 2, maxOutstandingDeliveries: 2 });
+        await seed([2, 2, 2]);
+        const { w, http, track, releaseAll } = holdPushes();
         const release = sinon.spy(db, 'releaseReservations');
         releaseAll();
         http.onFirstCall().callsArgWith(1, null, { statusCode: 400 });
@@ -1572,10 +1668,10 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       });
 
       it('stops new reservations when a release fails and drains the pending requests', async () => {
-        await seed([10]);
-        const { w, http, pending, afterClaim, releaseAll, claims } = holdPushes({ maxOutstandingDeliveries: 2 });
+        await seed([1, 1, 1, 1, 1]);
+        const { w, http, pending, afterClaim, releaseAll, claims } = holdPushes();
         sinon.stub(db, 'releaseReservations').rejects(new Error('write concern timeout'));
-        const ready = afterClaim(2);
+        const ready = afterClaim(4);
         const poll = w.poll();
         try {
           await ready;
@@ -1586,8 +1682,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
           await poll;
         }
         expect(await poll).to.equal('error');
-        expect(http.callCount).to.equal(2);
-        expect(claims.callCount).to.equal(2);
+        expect(http.callCount).to.equal(4);
+        expect(claims.callCount).to.equal(4);
       });
     });
 
@@ -1601,7 +1697,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
           clock.tick(59_999);
           expect(await w.poll()).to.equal('paused');
           expect(prices.callCount).to.equal(1);
-          expect(claims.callCount).to.equal(1);
+          expect(claims.callCount).to.equal(6);
           expect(http.callCount).to.equal(1);
           expect(track.called).to.equal(false);
           expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES)
@@ -1613,10 +1709,11 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         ['125', 125_000], [new Date(now + 90_000).toUTCString(), 90_000], ['2', 60_000], ['invalid', 60_000]
       ] as const) {
         it(`uses the longer of the minimum delay and Retry-After ${retryAfter}`, async () => {
-          await seed([2]);
-          const { w, http, releaseAll } = holdPushes({ brazeFailureThreshold: 1 });
+          await seed([1, 1, 1, 1, 1, 1]);
+          const { w, http, releaseAll } = holdPushes();
           releaseAll();
-          http.onFirstCall().callsFake((_req, cb) => cb(null, {
+          for (let i = 0; i < 4; i++) http.onCall(i).callsArgWith(1, null, { statusCode: 503 });
+          http.onCall(4).callsFake((_req, cb) => cb(null, {
             statusCode: 503, headers: { 'retry-after': retryAfter, 'x-ratelimit-reset': String(now / 1000 + 3600) }
           }));
           expect(await w.poll()).to.equal('paused');
@@ -1624,19 +1721,19 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
           expect(await w.poll()).to.equal('paused');
           clock.tick(1);
           expect(await w.poll()).to.equal('complete');
-          expect(http.callCount).to.equal(2);
+          expect(http.callCount).to.equal(6);
         });
       }
 
       it('retains an earlier retry deadline across consecutive failures without pausing prematurely', async () => {
-        await seed([4]);
+        await seed(Array(4).fill(1));
         const { w, http, claims, releaseAll } = holdPushes();
         releaseAll();
         http.onFirstCall().callsFake((_req, cb) => cb(null, { statusCode: 503, headers: { 'retry-after': '180' } }));
         for (let i = 1; i < 5; i++) http.onCall(i).callsFake((_req, cb) => cb(null, { statusCode: 503 }));
         expect(await w.poll()).to.equal('complete');
         clock.tick(10_000);
-        await seed([6]);
+        await seed(Array(6).fill(1));
         expect(await w.poll()).to.equal('paused');
         expect(claims.callCount).to.equal(5);
         clock.tick(169_999);
@@ -1648,8 +1745,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
 
       for (const statusCode of [400, 404, 200]) {
         it(`pauses after five HTTP ${statusCode} batches without a success acknowledgment`, async () => {
-          await seed([12]);
-          const { w, http, claims, track } = holdPushes({ brazeBatchSize: 2, maxOutstandingDeliveries: 2 });
+          await seed(Array(6).fill(2));
+          const { w, http, claims, track } = holdPushes();
           http.callsFake((_req, cb) => cb(null, { statusCode }, { message: 'rejected' }));
           expect(await w.poll()).to.equal('paused');
           expect(http.callCount).to.equal(5);
@@ -1661,12 +1758,12 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       }
 
       it('resets consecutive failures on acceptance, including success with nonfatal errors', async () => {
-        await seed([4]);
-        const { w, http, claims } = holdPushes({ maxOutstandingDeliveries: 1 });
+        await seed(Array(4).fill(1));
+        const { w, http, claims } = holdPushes();
         http.callsFake((_req, cb) => cb(null, { statusCode: 503 }));
         expect(await w.poll()).to.equal('complete');
         expect(claims.callCount).to.equal(4);
-        await seed([20]);
+        await seed(Array(20).fill(1));
         http.onCall(4).callsFake((_req, cb) => cb(null, { statusCode: 201 }, { message: 'success' }));
         http.onCall(9).callsFake((_req, cb) => cb(null, { statusCode: 201 }, { message: 'success', errors: ['recipient issue'] }));
         http.onCall(10).callsFake((_req, cb) => cb(new Error('timeout')));
@@ -1678,59 +1775,28 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       });
 
       it('trips on the fifth consecutive failure even when the first four were in the previous poll', async () => {
-        await seed([4]);
+        await seed(Array(4).fill(1));
         const { w, http, claims } = holdPushes();
         http.callsFake((_req, cb) => cb(new Error('timeout')));
         expect(await w.poll()).to.equal('complete');
-        await seed([10]);
+        await seed(Array(10).fill(1));
         expect(await w.poll()).to.equal('paused');
         expect(claims.callCount).to.equal(5);
         expect(http.callCount).to.equal(5);
       });
 
-      it('cancels queued sends when the circuit opens and honors a later 429 from an in-flight request', async () => {
-        await seed([4, 4, 4]);
-        const { w, http, claims, afterClaim, pending, releaseAll, track, flush } = holdPushes({
-          maxOutstandingDeliveries: 8, brazeConcurrency: 2, maxReservationsPerMarket: 2
-        });
-        const full = afterClaim(8);
-        const polling = w.poll();
-        try {
-          await full;
-          expect(http.callCount).to.equal(2);
-          pending.shift()(401);
-          pending.shift()(429, { 'x-ratelimit-reset': String(now / 1000 + 90) });
-        } finally {
-          releaseAll();
-          await polling;
-        }
-        expect(await polling).to.equal('paused');
-        expect(claims.callCount).to.equal(8);
-        expect(http.callCount).to.equal(2);
-        expect(track.called).to.equal(false);
-        expect(flush.callCount).to.equal(1);
-        clock.tick(89_999);
-        expect(await w.poll()).to.equal('paused');
-        clock.tick(1);
-        expect(await w.poll()).to.equal('complete');
-        const attempted = http.getCalls().map(call => call.args[0].body.external_user_ids[0]);
-        expect(attempted).to.have.length(14);
-        expect(new Set(attempted.slice(2)).size).to.equal(12);
-        expect(track.callCount).to.equal(12);
-      });
-
-      it('cancels all 196 queued devices on a 429 and keeps accepted and uncertain sends on cooldown', async () => {
+      it('leaves 196 devices unreserved on a 429 and keeps accepted and uncertain sends on cooldown', async () => {
         await seed(Array(200).fill(1));
-        const { w, http, pending, afterClaim, releaseAll, track } = holdPushes({ brazeBatchSize: 50, brazeBatchWaitMs: 60_000 });
-        const full = afterClaim(200);
+        const { w, http, pending, afterClaim, releaseAll, track } = holdPushes();
+        const full = afterClaim(4);
         const polling = w.poll();
         try {
           await full;
           expect(http.callCount).to.equal(4);
-          pending.shift()(429, { 'x-ratelimit-retry-after': '180' });
+          pending.shift()(429, { 'x-ratelimit-retry-after': '90' });
           pending.shift()(201);
           pending.shift()(503);
-          pending.shift()(429, { 'x-ratelimit-retry-after': '90' });
+          pending.shift()(429, { 'x-ratelimit-retry-after': '180' });
         } finally {
           releaseAll();
           await polling;
@@ -1752,48 +1818,43 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         expect(track.callCount).to.equal(199);
       });
 
-      it('cancels full and partial batches and a reservation that finishes after the pause', async () => {
-        await seed([2, 2, 1, 1]);
-        const { w, http, pending, releaseAll, track } = holdPushes({
-          brazeBatchSize: 2, brazeConcurrency: 1, brazeBatchWaitMs: 60_000
-        });
-        // The first batch is in flight, the second is queued, and market002 is still filling.
-        const reserve = db.reserve.bind(db);
-        sinon.stub(db, 'reserve').callsFake(async (...args) => {
-          const won = await reserve(...args);
-          if (args[0].providerId === 'market003') {
+      for (const stage of ['reserve', 'reserveDestination'] as const) {
+        it(`cancels an unsent batch when another request returns 429 during ${stage}`, async () => {
+          await seed([2, 3, 1]);
+          const { w, http, pending, releaseAll, track, claims } = holdPushes();
+          const claim = PriceAlertStorage.prototype[stage].bind(db);
+          const operation = stage === 'reserve' ? sinon.stub(db, 'reserve').callsFake(claim) : claims;
+          operation.onCall(3).callsFake(async (...args) => {
+            const won = await claim(...args);
             pending.shift()(429);
             releaseAll();
-          }
+            return won;
+          });
+          expect(await w.poll()).to.equal('paused');
+          expect(http.callCount).to.equal(1);
+          expect(track.called).to.equal(false);
+          expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES)
+            .countDocuments({ nextEligibleAt: 0 })).to.equal(6);
+          expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES)
+            .countDocuments({ expiresAt: { $gt: new Date(now) } })).to.equal(0);
+        });
+      }
+
+      it('reports a cleanup failure when an in-flight pause cancels preparation', async () => {
+        await seed([1, 3]);
+        const { w, http, pending, claims } = holdPushes();
+        const release = db.releaseReservations.bind(db);
+        sinon.stub(db, 'releaseReservations').callsFake(async batch => {
+          if (batch[0].rule.providerId === 'market001') throw new Error('write concern timeout');
+          return release(batch);
+        });
+        claims.onCall(2).callsFake(async (...args) => {
+          const won = await PriceAlertStorage.prototype.reserveDestination.call(db, ...args);
+          pending.shift()(401);
           return won;
         });
-        expect(await w.poll()).to.equal('paused');
+        expect(await w.poll()).to.equal('error');
         expect(http.callCount).to.equal(1);
-        expect(track.called).to.equal(false);
-        expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES)
-          .countDocuments({ nextEligibleAt: 0 })).to.equal(6);
-        expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES)
-          .countDocuments({ expiresAt: { $gt: new Date(now) } })).to.equal(0);
-      });
-
-      it('stops dispatch after consecutive failures and reports a failed cancellation during drain', async () => {
-        await seed([4]);
-        const { w, http, pending, afterClaim, releaseAll } = holdPushes({
-          brazeConcurrency: 1, brazeFailureThreshold: 1, maxOutstandingDeliveries: 4
-        });
-        const release = sinon.stub(db, 'releaseReservations').rejects(new Error('write concern timeout'));
-        const full = afterClaim(4);
-        const polling = w.poll();
-        try {
-          await full;
-          pending.shift()(503);
-        } finally {
-          releaseAll();
-          await polling;
-        }
-        expect(await polling).to.equal('error');
-        expect(http.callCount).to.equal(1);
-        expect(release.getCalls().flatMap(call => call.args[0])).to.have.length(3);
         expect(await w.poll()).to.equal('paused');
       });
 
@@ -1810,18 +1871,18 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         expect(await w.poll()).to.equal('complete');
         expect(http.callCount).to.equal(1);
         expect(await w.poll()).to.equal('paused');
-        expect(claims.callCount).to.equal(2);
+        expect(claims.callCount).to.equal(9);
         clock.tick(59_999);
         expect(await w.poll()).to.equal('paused');
         clock.tick(1);
 
-        const probe = afterClaim(3);
+        const probe = afterClaim(10);
         const polling = w.poll();
         try {
           await probe;
           expect(http.callCount).to.equal(3);
-          expect(claims.callCount).to.equal(3);
-          expect(reserve.callCount).to.equal(3);
+          expect(claims.callCount).to.equal(10);
+          expect(reserve.callCount).to.equal(10);
           expect(await w.poll()).to.equal('idle');
           await db.saveRegistration(rows[3].alertSetId, { pushEnabled: false });
         } finally {
@@ -1829,48 +1890,39 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
           await polling;
         }
         expect(await polling).to.equal('complete');
-        // The first, rejected request is eligible again when the cursor wraps.
-        expect(http.getCalls().map(call => call.args[0].body.external_user_ids[0]))
-          .to.deep.equal(rows.filter((_, i) => i !== 3).concat(rows[0]).map(row => 'profile-' + row.alertSetId));
+        const batches = http.getCalls().map(call => call.args[0].body.external_user_ids);
+        expect(batches.map(batch => batch.length)).to.deep.equal([8, 1, 1, 5]);
+        expect(batches.slice(1).flat()).to.deep.equal(rows.filter((_, i) => i !== 3).map(row => 'profile-' + row.alertSetId));
         expect((await db.getRule(rows[3].alertSetId, rows[3].assetKey)).nextEligibleAt).to.equal(0);
       });
 
       it('rechecks quote age before making more reservations after a successful probe', async () => {
         await seed([5]);
-        const { w, http, claims, afterClaim, releaseAll } = holdPushes({ brazeRecoveryDelayMs: 2000 });
+        const { w, http, claims, afterClaim, releaseAll } = holdPushes();
         http.onFirstCall().callsFake((_req, cb) => cb(null, { statusCode: 401 }));
         expect(await w.poll()).to.equal('paused');
-        clock.tick(2000);
-        const probe = afterClaim(2);
+        clock.tick(60_000);
+        const probe = afterClaim(6);
         const polling = w.poll();
         try {
           await probe;
-          clock.tick(options().maxSourceAgeMs + 1);
+          clock.tick(300_000 + 1);
         } finally {
           releaseAll();
           await polling;
         }
-        expect(claims.callCount).to.equal(2);
-        expect(await w.poll()).to.equal('complete');
         expect(claims.callCount).to.equal(6);
+        expect(await w.poll()).to.equal('complete');
+        expect(claims.callCount).to.equal(10);
       });
 
       it('releases a rejected reservation even when the circuit opens during the final drain', async () => {
         await seed([1]);
         const { w, http, afterClaim, pending, releaseAll } = holdPushes();
         const reserved = afterClaim(1);
-        const drained = new Promise<void>(resolveDrain => {
-          const read = db.candidates.bind(db);
-          sinon.stub(db, 'candidates').callsFake(async (...args) => {
-            const result = await read(...args);
-            if (!result.length) setImmediate(resolveDrain);
-            return result;
-          });
-        });
         const polling = w.poll();
         try {
           await reserved;
-          await drained;
           pending.shift()(429);
           expect(await polling).to.equal('paused');
         } finally {
@@ -1888,7 +1940,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     it('yields to another market before slow suppression writes exhaust quote freshness', async () => {
       await seed([1000, 1]);
       await pauseRange(1000, 0, 1000);
-      const quote = { ...market().bitcoin, last_updated_at: (now - options().maxSourceAgeMs + 5000) / 1000 };
+      const quote = { ...market().bitcoin, last_updated_at: (now - 300_000 + 5000) / 1000 };
       prices.resolves({ market000: quote, market001: quote });
       const mark = db.markSuppressed.bind(db);
       const suppressed = sinon.stub(db, 'markSuppressed').callsFake(async (candidate, at) => {
@@ -1906,7 +1958,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     it('counts every candidate and wraps a paused market only once across capped turns', async () => {
       await seed([7, 1]);
       const rows = await pauseRange(7, 0, 7);
-      const { w, claims, releaseAll } = holdPushes({ maxCandidatesPerMarket: 2 });
+      const { w, claims, releaseAll } = holdPushes();
       releaseAll();
       (w as any).positions.set('market000:USD', rows[4]._id);
       const mark = db.markSuppressed.bind(db);
@@ -1933,10 +1985,12 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       await seed([1, 1]);
       await db.reserveDestination('profile-1', deviceFor(1), 'market000', now, randomUUID());
       const analytics = new PriceAlertAnalytics();
-      const track = sinon.stub(analytics, 'track').throws(new Error('tracking unavailable'));
+      const track = sinon.stub(analytics, 'track');
+      track.onFirstCall().throws(new Error('tracking unavailable'));
       const w = new PriceAlertWorker(db, provider, delivery, options(), analytics);
       expect(await w.poll()).to.equal('complete');
       expect(track.firstCall.args[2]).to.equal('rate_limit');
+      expect(track.secondCall.args[0].rule.providerId).to.equal('market001');
       expect(sent.map(item => item.rule.providerId)).to.deep.equal(['market001']);
       expect((logger.info as sinon.SinonStub).lastCall.args[1]).to.deep.equal({ destination_cooldown: 1, analytics_error: 1 });
     });
@@ -1952,347 +2006,144 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       expect((await db.getRule('1', 'market000')).lastSuppressedAt).to.equal(now);
     });
 
-    it('reads 1,000 paused rules in bulk with one market reservation left and reaches the next market', async () => {
-      await seed([1047, 1]);
-      await pauseRange(1047, 47, 1000);
-      const suppressed = sinon.spy(db, 'markSuppressed');
-      const candidates = db.candidates.bind(db);
-      const registrations = db.registrationsForRules.bind(db);
-      let reads = 0;
-      const read = () => { reads++; clock.tick(5); };
-      sinon.stub(db, 'candidates').callsFake(async (...args) => {
-        if (args[0].providerId === 'market000') read();
-        return candidates(...args);
-      });
-      sinon.stub(db, 'registrationsForRules').callsFake(async rows => {
-        if (rows[0].providerId === 'market000') read();
-        return registrations(rows);
-      });
-      // Five seconds of freshness remain for both markets.
-      const quote = { ...market().bitcoin, last_updated_at: (now - options().maxSourceAgeMs + 5000) / 1000 };
-      prices.resolves({ market000: quote, market001: quote });
+    it('reads past 1,000 paused registrations and reaches a smaller market on the first round', async () => {
+      await seed([1001, 1]);
+      const rows = await pauseRange(1001, 0, 1000);
+      const mark = sinon.spy(db, 'markSuppressed');
+      const reads = sinon.spy(db, 'registrationsForRules');
       expect(await worker().poll()).to.equal('complete');
-      // The first 100-candidate turn reads 48, 48 and 4. Ten more pages plus one terminal read follow.
-      expect(reads).to.be.at.most(27);
-      expect(suppressed.callCount).to.equal(1000);
-      expect(sent).to.have.length(48);
-      expect(sent[47].rule.providerId).to.equal('market001');
+      expect(sent.map(item => item.rule.providerId)).to.deep.equal(['market001', 'market000']);
+      expect(sent[1].rule._id).to.equal(rows[1000]._id);
+      expect(mark.callCount).to.equal(1000);
+      expect(reads.callCount).to.equal(22);
+      expect(reads.getCalls().every(call => call.args[0].length <= 50)).to.equal(true);
     });
 
-    it('buffers a dense rule page across waits and only reserves the last free slot', async () => {
-      await seed([149]);
-      // The first registration batch fills 47 slots. The next one-row lookup is paused.
-      const rows = await pauseRange(149, 47, 2);
-      const candidates = sinon.spy(db, 'candidates');
-      const registrations = sinon.spy(db, 'registrationsForRules');
-      const reserve = sinon.spy(db, 'reserve');
-      const { w, http, claims, afterClaim, pending, releaseAll } = holdPushes({
-        maxReservationsPerMarket: 200, maxOutstandingDeliveries: 48, brazeConcurrency: 4
+    for (const count of [0, 1, 49, 50, 51, 99, 100, 101, 121, 960]) {
+      it(`submits ${count} eligible recipients in page-local batches with one quote per market`, async () => {
+        await seed([count]);
+        const { w, http, releaseAll, track } = holdPushes();
+        const pages = sinon.spy(db, 'candidates');
+        releaseAll();
+        expect(await w.poll()).to.equal(count ? 'complete' : 'idle');
+        const recipients = http.getCalls().map(call => call.args[0].body.external_user_ids);
+        expect(recipients.map(ids => ids.length)).to.deep.equal(
+          Array.from({ length: Math.ceil(count / 50) }, (_, i) => Math.min(50, count - i * 50)));
+        expect(new Set(recipients.flat()).size).to.equal(count);
+        expect(track.callCount).to.equal(count);
+        expect(prices.callCount).to.equal(count ? 1 : 0);
+        if (count === 960) expect(pages.callCount).to.equal(10);
       });
-      const full = afterClaim(48);
-      const oneMore = afterClaim(49);
-      const polling = w.poll();
+    }
+
+    it('waits for capacity before reloading preferences, profile, device and current rule eligibility', async () => {
+      await seed([206]);
+      const rows = await db.candidates({ ...observation(), providerId: 'market000' }, now, undefined, undefined, 206);
+      const reads = sinon.spy(db, 'registrationsForRules');
+      const { w, http, claims, afterClaim, releaseAll } = holdPushes();
+      const full = afterClaim(200);
+      const poll = w.poll();
       try {
         await full;
-        expect(candidates.getCalls().map(call => call.args[4])).to.deep.equal([100]);
-        expect(registrations.getCalls().map(call => call.args[0].length)).to.deep.equal([48, 1, 4]);
-        expect(reserve.callCount).to.equal(48);
-        expect(claims.callCount).to.equal(48);
-        expect(pending).to.have.length(4);
-        expect((await db.getRule(rows[50].alertSetId, rows[50].assetKey)).nextEligibleAt).to.equal(0);
-        pending.pop()();
-        await oneMore;
-        expect(candidates.callCount).to.equal(1);
-        expect(registrations.lastCall.args[0].map(row => row._id)).to.deep.equal([rows[50]._id]);
-        expect(reserve.callCount).to.equal(49);
-        expect(claims.callCount).to.equal(49);
+        expect(reads.callCount).to.equal(4);
+        expect(claims.callCount).to.equal(200);
+        await db.saveRegistration(rows[200].alertSetId, { pushEnabled: false });
+        await db.saveRegistration(rows[201].alertSetId, { priceAlertsEnabled: false });
+        await db.saveRegistration(rows[202].alertSetId, { externalUserId: 'new', brazeDeviceId: otherDevice });
+        await db.saveRegistration(rows[203].alertSetId, { brazeDeviceId: null });
+        await db.disableRule(rows[204].alertSetId, 'market000');
+        await db.saveRule(rows[205].alertSetId, { ...asset, assetKey: 'market000', providerId: 'market000' }, 20, 'USD');
       } finally {
         releaseAll();
-        await polling;
+        await poll;
       }
-      expect(await polling).to.equal('complete');
-      expect((await Promise.all(candidates.returnValues)).map(page => page.length)).to.deep.equal([100, 49, 0]);
-      const eligible = rows.slice(0, 47).concat(rows.slice(49));
-      expect(reserve.getCalls().map(call => call.args[0]._id)).to.deep.equal(eligible.map(row => row._id));
-      expect(http.getCalls().map(call => call.args[0].body.external_user_ids[0]))
-        .to.deep.equal(eligible.map(row => 'profile-' + row.alertSetId));
+      expect(claims.callCount).to.equal(201);
+      expect(http.lastCall.args[0].body.external_user_ids).to.deep.equal(['new']);
+      expect(http.lastCall.args[0].body.messages.android_push.alert).to.contain(pairHash('new', otherDevice));
+      for (const i of [200, 201, 203, 204, 205]) expect((await db.getRule(rows[i].alertSetId, 'market000')).nextEligibleAt).to.equal(0);
     });
 
-    it('derives the initial buffer from the market limit even with a single delivery slot', async () => {
-      await seed([25]);
-      const candidates = sinon.spy(db, 'candidates');
-      const registrations = sinon.spy(db, 'registrationsForRules');
-      const { w, http, releaseAll } = holdPushes({ maxReservationsPerMarket: 12, maxOutstandingDeliveries: 1 });
+    it('cancels a batch if the quote expires during the last destination write', async () => {
+      await seed([3]);
+      const { w, http, claims, releaseAll } = holdPushes();
       releaseAll();
-      expect(await w.poll()).to.equal('complete');
-      const pages = await Promise.all(candidates.returnValues);
-      expect(pages.filter(page => page.length).map(page => page.length)).to.deep.equal([12, 12, 1]);
-      expect(pages.flat()).to.have.length(25);
-      expect(registrations.callCount).to.equal(25);
-      expect(http.callCount).to.equal(25);
-    });
-
-    it('grows read-ahead from the market limit when the delivery pool has spare capacity', async () => {
-      await seed([42]);
-      await pauseRange(42, 0, 41);
-      const registrations = sinon.spy(db, 'registrationsForRules');
-      const { w, http, releaseAll } = holdPushes({ maxReservationsPerMarket: 2, maxOutstandingDeliveries: 48 });
-      releaseAll();
-      expect(await w.poll()).to.equal('complete');
-      expect(registrations.getCalls().map(call => call.args[0].length)).to.deep.equal([2, 8, 32]);
-      expect(http.callCount).to.equal(1);
-    });
-
-    it('bounds reads for alternating rules with one reservation per turn and preserves eligibility on resume', async () => {
-      await seed([500]);
-      const rows = await db.candidates({ ...observation(), providerId: 'market000' }, now, undefined, undefined, 500);
-      const paused = rows.filter((_, i) => i % 2 === 0).map(row => row.alertSetId);
-      const eligible = rows.filter((_, i) => i % 2 === 1).map(row => row.alertSetId);
-      const registrations = storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_REGISTRATIONS);
-      const setEnabled = (enabled: boolean) =>
-        registrations.updateMany({ _id: { $in: paused } }, { $set: { priceAlertsEnabled: enabled } });
-      await setEnabled(false);
-
-      const ruleReads = sinon.spy(db, 'candidates');
-      const registrationReads = sinon.spy(db, 'registrationsForRules');
-      const { w, http, releaseAll } = holdPushes({ maxReservationsPerMarket: 1, maxOutstandingDeliveries: 48 });
-      const recipients = () => http.getCalls().flatMap(call => call.args[0].body.external_user_ids).sort();
-      releaseAll();
-      expect(await w.poll()).to.equal('complete');
-      expect(recipients()).to.deep.equal(eligible.map(id => 'profile-' + id).sort());
-      expect((await Promise.all(ruleReads.returnValues)).flat().length).to.be.below(2000);
-      expect((await Promise.all(registrationReads.returnValues)).flat().length).to.be.below(2000);
-
-      // Resume without advancing the clock. Only the previously paused rules should fire.
-      await setEnabled(true);
-      http.resetHistory();
-      expect(await w.poll()).to.equal('complete');
-      expect(recipients()).to.deep.equal(paused.map(id => 'profile-' + id).sort());
-    });
-
-    it('grows registration lookups through paused rules and resets after a reservation', async () => {
-      await seed([200]);
-      await pauseRange(200, 0, 198);
-      const candidates = sinon.spy(db, 'candidates');
-      const registrations = sinon.spy(db, 'registrationsForRules');
-      const { w, http, releaseAll } = holdPushes({ maxReservationsPerMarket: 100, maxOutstandingDeliveries: 1 });
-      releaseAll();
-      expect(await w.poll()).to.equal('complete');
-      // The last 15 entries finish the first 100-rule buffer. The final candidate needs a fresh lookup.
-      expect(registrations.getCalls().map(call => call.args[0].length)).to.deep.equal([1, 4, 16, 64, 15, 100, 1]);
-      expect((await Promise.all(candidates.returnValues)).flat()).to.have.length(200);
-      expect(http.callCount).to.equal(2);
-    });
-
-    it('bounds documents fetched when eligibility alternates and only one delivery slot is free', async () => {
-      await seed([80]);
-      const rows = await db.candidates({ ...observation(), providerId: 'market000' }, now, undefined, undefined, 80);
-      for (const row of rows.filter((_, i) => i % 2 === 0)) {
-        await db.saveRegistration(row.alertSetId, { pushEnabled: false });
-      }
-      const candidates = sinon.spy(db, 'candidates');
-      const registrations = sinon.spy(db, 'registrationsForRules');
-      const { w, http, releaseAll } = holdPushes({ maxOutstandingDeliveries: 1 });
-      releaseAll();
-      expect(await w.poll()).to.equal('complete');
-      expect(candidates.callCount).to.equal(3);
-      expect((await Promise.all(candidates.returnValues)).flat()).to.have.length(80);
-      expect((await Promise.all(registrations.returnValues)).flat().length).to.be.at.most(200);
-      expect(http.getCalls().map(call => call.args[0].body.external_user_ids[0]))
-        .to.deep.equal(rows.filter((_, i) => i % 2 === 1).map(row => 'profile-' + row.alertSetId));
-    });
-
-    it('rechecks buffered rules atomically when a threshold changes or an alert is disabled', async () => {
-      await seed([4]);
-      const rows = await db.candidates({ ...observation(), providerId: 'market000' }, now, undefined, undefined, 4);
-      const candidates = sinon.spy(db, 'candidates');
-      const { w, http, afterClaim, releaseAll } = holdPushes({ maxOutstandingDeliveries: 1 });
-      const full = afterClaim(1);
-      const polling = w.poll();
-      try {
-        await full;
-        expect(await candidates.firstCall.returnValue).to.have.length(4);
-        await db.saveRule(rows[1].alertSetId, { ...asset, assetKey: 'market000', providerId: 'market000' }, 10, 'USD');
-        await db.disableRule(rows[2].alertSetId, rows[2].assetKey);
-      } finally {
-        releaseAll();
-        await polling;
-      }
-      expect(await polling).to.equal('complete');
-      expect(http.getCalls().map(call => call.args[0].body.external_user_ids[0]))
-        .to.deep.equal([rows[0], rows[3]].map(row => 'profile-' + row.alertSetId));
-      expect(await w.poll()).to.equal('complete');
-      expect(http.callCount).to.equal(3);
-      expect(http.lastCall.args[0].body.external_user_ids).to.deep.equal(['profile-' + rows[1].alertSetId]);
-      expect(http.lastCall.args[0].body.messages.android_push.extra.thresholdPct).to.equal(10);
-    });
-
-    it('bounds all markets to 25 outstanding recipients, 10 per turn and 4 concurrent requests', async () => {
-      await seed([12, 12, 12]);
-      const reserve = sinon.spy(db, 'reserve');
-      const { w, http, claims, afterClaim, pending, releaseAll, flush } = holdPushes({
-        maxReservationsPerMarket: 10, maxOutstandingDeliveries: 25, brazeConcurrency: 4
+      claims.onCall(2).callsFake(async (...args) => {
+        const result = await PriceAlertStorage.prototype.reserveDestination.call(db, ...args);
+        clock.tick(300001);
+        return result;
       });
-      const full = afterClaim(25);
-      const oneMore = afterClaim(26);
-      const polling = w.poll();
-      try {
-        await full;
-        expect(pending).to.have.length(4);
-        expect(http.callCount).to.equal(4);
-        expect(reserve.callCount).to.equal(25);
-        expect(claims.callCount).to.equal(25);
-        const ids = reserve.getCalls().map(call => call.args[0].providerId);
-        expect(ids).to.deep.equal([...Array(10).fill('market000'), ...Array(10).fill('market001'), ...Array(5).fill('market002')]);
-        expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES).countDocuments({})).to.equal(25);
-        expect(flush.called).to.equal(false);
-        expect(await w.poll()).to.equal('idle');
-
-        // Keep the oldest request blocked. A later completion must immediately free one slot.
-        pending.pop()();
-        await oneMore;
-        expect(http.callCount).to.equal(5);
-        expect(pending).to.have.length(4);
-        expect(reserve.callCount).to.equal(26);
-        expect(claims.callCount).to.equal(26);
-      } finally {
-        releaseAll();
-        await polling;
-      }
-      expect(await polling).to.equal('complete');
-      expect(flush.callCount).to.equal(1);
-      expect(http.callCount).to.equal(36);
-      expect(new Set(http.getCalls().map(call => call.args[0].body.external_user_ids[0])).size).to.equal(36);
-      for (const call of http.getCalls()) {
-        const { external_user_ids, messages } = call.args[0].body;
-        expect(external_user_ids).to.have.length(1);
-        const user = external_user_ids[0];
-        expect(messages.android_push.alert).to.include(pairHash(user, deviceFor(Number(user.slice('profile-'.length)))));
-        expect(messages.apple_push.alert.body).to.equal(messages.android_push.alert);
-      }
-    });
-
-    it('drains all 47 acknowledged sends exactly once on a database error reserving number 48', async () => {
-      await seed([49, 2]);
-      const original = db.reserve.bind(db);
-      const reserve = sinon.stub(db, 'reserve').callsFake(original);
-      let failed: () => void;
-      const failure = new Promise<void>(resolveFailure => { failed = resolveFailure; });
-      reserve.onCall(47).callsFake(async () => {
-        failed();
-        throw new Error('reservation write failed');
-      });
-      const { w, http, claims, releaseAll, flush, track } = holdPushes();
-      const polling = w.poll();
-      try {
-        await failure;
-        expect(http.callCount).to.equal(4);
-        expect(flush.called).to.equal(false);
-        expect(await w.poll()).to.equal('idle');
-      } finally {
-        releaseAll();
-        await polling;
-      }
-      expect(await polling).to.equal('error');
-      expect(reserve.callCount).to.equal(48);
-      expect(claims.callCount).to.equal(47);
-      expect(http.getCalls().map(call => call.args[0].body.external_user_ids[0]))
-        .to.deep.equal(claims.getCalls().map(call => call.args[0]));
-      expect(track.callCount).to.equal(47);
-      expect(flush.calledOnce && flush.calledAfter(track)).to.equal(true);
-    });
-
-    it('refreshes preferences and the target after waiting partway through a registration batch', async () => {
-      await seed([5]);
-      const rows = (await pauseRange(5, 0, 1)).slice(1);
-      const registrations = sinon.spy(db, 'registrationsForRules');
-      const { w, http, claims, afterClaim, releaseAll } = holdPushes({ maxOutstandingDeliveries: 1 });
-      const full = afterClaim(1);
-      const polling = w.poll();
-      try {
-        await full;
-        expect(registrations.lastCall.args[0].map(row => row._id)).to.deep.equal(rows.map(row => row._id));
-        await db.saveRegistration(rows[1].alertSetId, { pushEnabled: false });
-        await db.saveRegistration(rows[2].alertSetId, { priceAlertsEnabled: false });
-        await db.saveRegistration(rows[3].alertSetId, { externalUserId: 'changed-profile', brazeDeviceId: otherDevice });
-      } finally {
-        releaseAll();
-        await polling;
-      }
-      expect(claims.callCount).to.equal(2);
-      expect(http.callCount).to.equal(2);
-      expect(http.lastCall.args[0].body.external_user_ids).to.deep.equal(['changed-profile']);
-      expect(http.lastCall.args[0].body.messages.android_push.alert).to.include(pairHash('changed-profile', otherDevice));
-      for (const row of rows.slice(1, 3)) {
-        expect((await db.getRule(row.alertSetId, row.assetKey)).nextEligibleAt).to.equal(0);
-      }
-    });
-
-    it('discards buffered candidates if the quote expires and resumes from the last processed rule', async () => {
-      await seed([4]);
-      const rows = await pauseRange(4, 0, 1);
-      const candidates = sinon.spy(db, 'candidates');
-      const { w, http, claims, afterClaim, releaseAll } = holdPushes({ maxOutstandingDeliveries: 1 });
-      const full = afterClaim(1);
-      const polling = w.poll();
-      try {
-        await full;
-        clock.tick(options().maxSourceAgeMs + 1);
-      } finally {
-        releaseAll();
-        await polling;
-      }
-      expect(claims.callCount).to.equal(1);
-      expect(http.callCount).to.equal(1);
-      expect(candidates.callCount).to.equal(1);
-      expect(await candidates.firstCall.returnValue).to.have.length(4);
-      candidates.resetHistory();
       expect(await w.poll()).to.equal('complete');
-      expect(candidates.firstCall.args[2]).to.equal(rows[1]._id);
-      expect(claims.callCount).to.equal(3);
-      expect(new Set(http.getCalls().map(call => call.args[0].body.external_user_ids[0])).size).to.equal(3);
+      expect(http.called).to.equal(false);
+      expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES).countDocuments({ nextEligibleAt: 0 })).to.equal(3);
+      expect(await storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_DELIVERIES)
+        .countDocuments({ expiresAt: { $gt: new Date(now) } })).to.equal(0);
+      expect(await w.poll()).to.equal('complete');
+      expect(http.firstCall.args[0].body.external_user_ids).to.have.length(3);
+    });
+
+    it('revisits interrupted interleaved groups and advances only past whole pages', async () => {
+      await seed([203]);
+      const rows = await pauseRange(203, 0, 100);
+      const rules = storage.db.collection(PRICE_ALERT_COLLECTIONS.PRICE_ALERT_RULES);
+      await rules.updateMany({ _id: { $in: rows.filter((_, i) => i % 2 === 1).map(row => row._id) } }, { $set: { thresholdPct: 10 } });
+      const list = db.registrationsForRules.bind(db);
+      const read = sinon.stub(db, 'registrationsForRules').callsFake(list);
+      const pages = sinon.spy(db, 'candidates');
+      const w = worker();
+      for (const interruption of [3, 5]) read.onCall(interruption).callsFake(async group => {
+        clock.tick(300001);
+        return list(group);
+      });
+      await w.poll();
+      expect(sent).to.have.length(50);
+      expect(sent.every(item => item.rule.thresholdPct === 5)).to.equal(true);
+      await w.poll();
+      expect(sent).to.have.length(100);
+      await w.poll();
+      expect(new Set(sent.map(item => item.rule._id)).size).to.equal(103);
+      expect(sent).to.have.length(103);
+      expect(pages.getCalls().slice(1, 4).map(call => call.args[2])).to.deep.equal(Array(3).fill(rows[99]._id));
+      expect(prices.callCount).to.equal(3);
     });
   });
 
   it('uses one qualifying observation for more than two caps worth of rules', async () => {
-    for (let i = 0; i < 7; i++) { await register('owner' + i); await rule('owner' + i); }
+    for (let i = 0; i < 205; i++) { await register('owner' + i); await rule('owner' + i); }
     prices.onFirstCall().resolves(market(10.2)); prices.onSecondCall().resolves(market(0));
-    const w = worker(); w.pageSize = 3; w.maxReservationsPerMarket = 2;
+    const w = worker();
     expect(await w.poll()).to.equal('complete');
-    expect(sent.length).to.equal(7);
-    expect(new Set(sent.map(item => item.rule._id)).size).to.equal(7);
+    expect(sent.length).to.equal(205);
+    expect(new Set(sent.map(item => item.rule._id)).size).to.equal(205);
     expect(new Set(sent.map(item => item.observation.id)).size).to.equal(1);
     expect(sent.every(item => item.observation.observedAt === now && item.observation.change24hPct === 10.2)).to.equal(true);
     expect(prices.callCount).to.equal(1);
-    await w.poll(); expect(sent.length).to.equal(7);
+    await w.poll(); expect(sent.length).to.equal(205);
   });
 
   it('competing workers taking continuation turns still send each reserved rule only once', async () => {
-    for (let i = 0; i < 7; i++) { await register('owner' + i); await rule('owner' + i); }
+    for (let i = 0; i < 205; i++) { await register('owner' + i); await rule('owner' + i); }
     const workers = [worker(), worker(), worker()];
-    for (const w of workers) { w.pageSize = 3; w.maxReservationsPerMarket = 2; }
     await Promise.all(workers.map(w => w.poll()));
-    expect(sent.length).to.equal(7);
-    expect(new Set(sent.map(item => item.rule._id)).size).to.equal(7);
+    expect(sent.length).to.equal(205);
+    expect(new Set(sent.map(item => item.rule._id)).size).to.equal(205);
     await workers[0].poll();
-    expect(sent.length).to.equal(7);
-    for (let i = 0; i < 7; i++) {
+    expect(sent.length).to.equal(205);
+    for (let i = 0; i < 205; i++) {
       expect((await db.getRule('owner' + i, asset.assetKey)).nextEligibleAt).to.equal(now + PRICE_ALERT_COOLDOWN_MS);
     }
   });
 
   it('gives all provider batches their first round before any continuation', async () => {
-    for (const id of ['a', 'b', 'c', 'd', 'e']) {
-      for (let i = 0; i < (id === 'a' ? 3 : 1); i++) {
+    const ids = Array.from({ length: 201 }, (_, i) => 'market' + String(i).padStart(3, '0'));
+    for (const id of ids) {
+      for (let i = 0; i < (id === ids[0] ? 101 : 1); i++) {
         await register(id + i); await rule(id + i, 'USD', 5, { ...asset, providerId: id });
       }
     }
     prices.callsFake(async ids => Object.fromEntries(ids.map(id => [id, market().bitcoin])));
-    const w = new PriceAlertWorker(db, provider, delivery, { ...options(), coinGeckoBatchSize: 1 });
-    w.pageSize = 2; w.maxReservationsPerMarket = 1;
-    await w.poll();
-    expect(sent.map(item => item.observation.providerId)).to.deep.equal(['a', 'b', 'c', 'd', 'e', 'a', 'a']);
-    expect(prices.getCalls().map(call => call.args[0])).to.deep.equal([['a'], ['b'], ['c'], ['d'], ['e']]);
+    await worker().poll();
+    expect(sent.map(item => item.observation.providerId)).to.deep.equal([...Array(99).fill(ids[0]), ...ids, ids[0]]);
+    expect(prices.getCalls().map(call => call.args[0])).to.deep.equal([ids.slice(0, 100), ids.slice(100, 200), ids.slice(200)]);
   });
 
   it('keeps separate observations for currencies sharing a provider market', async () => {
@@ -2300,9 +2151,9 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       await register(code + i); await rule(code + i, code);
     }
     prices.resolves({ bitcoin: { usd: 100, usd_24h_change: 6, eur: 90, eur_24h_change: -7, last_updated_at: now / 1000 } });
-    const w = worker(); w.maxReservationsPerMarket = 1;
+    const w = worker();
     await w.poll();
-    expect(sent.map(item => item.rule.code)).to.deep.equal(['EUR', 'USD', 'EUR', 'USD', 'EUR', 'USD']);
+    expect(sent.map(item => item.rule.code)).to.deep.equal(['EUR', 'EUR', 'EUR', 'USD', 'USD', 'USD']);
     for (const code of ['USD', 'EUR']) {
       const items = sent.filter(item => item.rule.code === code);
       expect(new Set(items.map(item => item.observation.id)).size).to.equal(1);
@@ -2319,11 +2170,11 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     prices.callsFake(async () => ({ ...market(), ethereum: market().bitcoin }));
     const original = db.registrationsForRules.bind(db);
     sinon.stub(db, 'registrationsForRules').callsFake(async rules => {
-      if (rules[0].providerId === 'bitcoin') clock.tick(100001);
+      if (rules[0].providerId === 'bitcoin') clock.tick(300001);
       return original(rules);
     });
     const candidates = sinon.spy(db, 'candidates');
-    const w = worker(); w.pageSize = 2; w.maxReservationsPerMarket = 1;
+    const w = worker();
     await w.poll();
     expect(sent.length).to.equal(0);
     expect((await db.getRule('eth', eth.assetKey)).nextEligibleAt).to.equal(0);
@@ -2335,36 +2186,36 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
   });
 
   it('stops stale continuations and resumes at the saved position on a fresh poll', async () => {
-    for (let i = 0; i < 5; i++) { await register('owner' + i); await rule('owner' + i); }
-    const sorted = await db.candidates(observation(), now, undefined, undefined, 20);
+    for (let i = 0; i < 103; i++) { await register('owner' + i); await rule('owner' + i); }
+    const sorted = await db.candidates(observation(), now, undefined, undefined, 103);
     await register('eth'); await rule('eth', 'USD', 5, { ...asset, providerId: 'ethereum' });
     prices.callsFake(async () => ({ ...market(), ethereum: market().bitcoin }));
-    delivery.send.callsFake(async items => {
+    delivery.sendBatch.callsFake(async items => {
       sent.push(...items);
       if (items.some(item => item.observation.providerId === 'ethereum')) clock.tick(300001);
     });
     const candidates = sinon.spy(db, 'candidates');
-    const w = worker(); w.pageSize = 3; w.maxReservationsPerMarket = 2;
+    const w = worker();
     await w.poll();
-    expect(sent.map(item => item.rule._id).slice(0, 2)).to.deep.equal(sorted.slice(0, 2).map(item => item._id));
-    expect(sent.length).to.equal(3);
-    for (const item of sorted.slice(2)) expect((await db.getRule(item.alertSetId, asset.assetKey)).nextEligibleAt).to.equal(0);
+    expect(sent.map(item => item.rule._id).slice(0, 100)).to.deep.equal(sorted.slice(0, 100).map(item => item._id));
+    expect(sent.length).to.equal(101);
+    for (const item of sorted.slice(100)) expect((await db.getRule(item.alertSetId, asset.assetKey)).nextEligibleAt).to.equal(0);
     candidates.resetHistory();
     await w.poll();
-    expect(sent.length).to.equal(6);
-    expect(new Set(sent.map(item => item.rule._id)).size).to.equal(6);
+    expect(sent.length).to.equal(104);
+    expect(new Set(sent.map(item => item.rule._id)).size).to.equal(104);
     const resumed = candidates.getCalls().find(call => call.args[0].providerId === 'bitcoin');
-    expect(resumed.args[2]).to.equal(sorted[1]._id);
+    expect(resumed.args[2]).to.equal(sorted[99]._id);
     expect(resumed.args[0].observedAt).to.equal(now + 300001);
-    expect(sent[3].observation.id).not.to.equal(sent[0].observation.id);
+    expect(sent[101].observation.id).not.to.equal(sent[0].observation.id);
     expect(prices.callCount).to.equal(2);
   });
 
-  it('handles a cap within a page, paused boundaries and wraparound without skipping or duplicating', async () => {
+  it('handles paused boundaries and wraparound without skipping or duplicating', async () => {
     for (let i = 0; i < 8; i++) { await register('owner' + i); await rule('owner' + i); }
     const sorted = await db.candidates(observation(), now, undefined, undefined, 20);
     for (const index of [1, 3, 6]) await db.saveRegistration(sorted[index].alertSetId, { priceAlertsEnabled: false });
-    const w = worker(); w.pageSize = 4; w.maxReservationsPerMarket = 2;
+    const w = worker();
     (w as any).positions.set('bitcoin:USD', sorted[6]._id);
     expect(await w.poll()).to.equal('complete');
     expect(sent.map(item => item.rule._id)).to.deep.equal([7, 0, 2, 4, 5].map(index => sorted[index]._id));
@@ -2380,10 +2231,10 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     };
 
     for (const [recoveryMs, expectedDelay] of [[2000, 60_000], [60_000, 60_000], [125_000, 121_000]]) {
-      it(`preserves database backoff when a ${recoveryMs}ms Braze pause starts during drain`, async () => {
-        for (const id of ['a', 'b', 'c']) { await register(id); await rule(id); }
+      it(`preserves database backoff with a ${recoveryMs}ms Retry-After during drain`, async () => {
+        for (const id of ['a', 'b', 'c']) { await register(id); await rule(id, 'USD', 5, { ...asset, assetKey: id }); }
         const timer = useTimerClock();
-        const opts = { ...options(), pollIntervalMs: 60_000, brazeRecoveryDelayMs: recoveryMs, brazeBatchSize: 1 };
+        const opts = options();
         const sender = new PriceAlertDelivery(opts, braze);
         const http = sinon.stub();
         http.onThirdCall().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
@@ -2403,7 +2254,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
           w.start();
           await draining;
           expect(http.callCount).to.equal(2);
-          http.firstCall.args[1](null, { statusCode: 429 });
+          http.firstCall.args[1](null, { statusCode: 429, headers: { 'retry-after': String(recoveryMs / 1000) } });
           clock.tick(4000);
           http.secondCall.args[1](null, { statusCode: 201 }, { message: 'success' });
           expect(await poll.firstCall.returnValue).to.equal('error');
@@ -2444,7 +2295,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       await register(); await rule();
       await register('second'); await rule('second');
       const timer = useTimerClock();
-      const opts = { ...options(), pollIntervalMs: 1000, brazeBatchSize: 1 };
+      const opts = priceAlertOptions({ pollIntervalMs: 1000 });
       const sender = new PriceAlertDelivery(opts, braze);
       const http = sinon.stub();
       http.onFirstCall().callsFake((_req, cb) => cb(null, {
@@ -2465,7 +2316,9 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         expect(await poll.secondCall.returnValue).to.equal('complete');
         expect(timer.lastCall.args[1]).to.equal(1000);
         expect(http.callCount).to.equal(3);
-        expect(http.thirdCall.args[0].body.external_user_ids).to.deep.equal(http.firstCall.args[0].body.external_user_ids);
+        expect(http.secondCall.args[0].body.external_user_ids).to.have.length(1);
+        expect(http.getCalls().slice(1).flatMap(call => call.args[0].body.external_user_ids))
+          .to.deep.equal(http.firstCall.args[0].body.external_user_ids);
       } finally { w.stop(); }
     });
 
@@ -2496,12 +2349,12 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         await register(); await rule();
         const timer = useTimerClock();
         prices.callsFake(async () => {
-          const original = market(); clock.tick(2000);
+          const original = market(); clock.tick(300001);
           if (failure === '429') throw { statusCode: 429 };
           if (failure === 'timeout') throw { code: 'ETIMEDOUT' };
           return original;
         });
-        const w = new PriceAlertWorker(db, provider, delivery, { ...options(), pollIntervalMs: 1000, maxSourceAgeMs: 100 });
+        const w = new PriceAlertWorker(db, provider, delivery, { ...options(), pollIntervalMs: 1000 });
         const poll = sinon.spy(w, 'poll');
         try {
           w.start(); expect(await poll.firstCall.returnValue).to.equal('complete');
@@ -2556,7 +2409,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     it('preserves database backoff when releasing a rejected batch fails during drain', async () => {
       await register(); await rule();
       const timer = useTimerClock();
-      const opts = { ...options(), brazeRecoveryDelayMs: 2000 };
+      const opts = priceAlertOptions({ pollIntervalMs: 90_000 });
       const sender = new PriceAlertDelivery(opts, braze);
       sender.request = sinon.stub().callsArgWith(1, null, { statusCode: 429 }) as unknown as typeof sender.request;
       const release = sinon.stub(db, 'releaseReservations').rejects(new Error('release unavailable'));
@@ -2614,7 +2467,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     });
 
     it('stops all markets on a continuation error, sends acknowledged reservations and backs off', async () => {
-      for (const id of ['bitcoin', 'zeta']) for (let i = 0; i < 4; i++) {
+      for (const id of ['bitcoin', 'zeta']) for (let i = 0; i < 102; i++) {
         await register(id + i); await rule(id + i, 'USD', 5, { ...asset, providerId: id });
       }
       const timer = useTimerClock();
@@ -2622,21 +2475,20 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       const original = db.reserve.bind(db);
       let count = 0;
       const reserve = sinon.stub(db, 'reserve').callsFake(async (...args) => {
-        if (++count === 6) { clock.tick(1200); throw new Error('continuation write failed'); }
+        if (++count === 202) { clock.tick(1200); throw new Error('continuation write failed'); }
         return original(...args);
       });
       const w = new PriceAlertWorker(db, provider, delivery, { ...options(), pollIntervalMs: 1000 });
-      w.pageSize = 3; w.maxReservationsPerMarket = 2;
       const poll = sinon.spy(w, 'poll');
       try {
         w.start(); expect(await poll.firstCall.returnValue).to.equal('error');
-        expect(reserve.callCount).to.equal(6);
-        expect(sent.map(item => item.observation.providerId)).to.deep.equal(['bitcoin', 'bitcoin', 'zeta', 'zeta', 'bitcoin']);
+        expect(reserve.callCount).to.equal(202);
+        expect(sent.map(item => item.observation.providerId)).to.deep.equal([...Array(100).fill('bitcoin'), ...Array(100).fill('zeta')]);
         expect(timer.lastCall.args[1]).to.equal(1000);
         clock.tick(999); expect(poll.callCount).to.equal(1);
         clock.tick(1); await poll.secondCall.returnValue;
-        expect(sent.length).to.equal(8);
-        expect(new Set(sent.map(item => item.rule._id)).size).to.equal(8);
+        expect(sent.length).to.equal(204);
+        expect(new Set(sent.map(item => item.rule._id)).size).to.equal(204);
       } finally { w.stop(); }
     });
   });

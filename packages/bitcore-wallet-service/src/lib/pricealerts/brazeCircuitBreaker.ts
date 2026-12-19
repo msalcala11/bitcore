@@ -1,7 +1,9 @@
 import logger from '../logger';
 import { MAX_TIMER_MS } from './config';
-import type { PriceAlertOptions } from './config';
 import type { BrazePushOutcome } from './delivery';
+
+const FAILURE_THRESHOLD = 5;
+const MIN_RECOVERY_MS = 60_000;
 
 function milliseconds(seconds: unknown): number | undefined {
   if (typeof seconds !== 'number' && (typeof seconds !== 'string' || !/^\d+(?:\.\d+)?$/.test(seconds.trim()))) return;
@@ -27,8 +29,6 @@ export class BrazeCircuitBreaker {
   private failures = 0;
   private resumeAt = 0;
   private state: 'ready' | 'paused' | 'probing' = 'ready';
-
-  constructor(private options: PriceAlertOptions) {}
 
   get paused() { return this.state === 'paused'; }
   get needsProbe() { return this.state === 'probing'; }
@@ -57,9 +57,9 @@ export class BrazeCircuitBreaker {
       return;
     }
     this.failures++;
-    if (!this.needsProbe && !immediate && this.failures < this.options.brazeFailureThreshold) return;
+    if (!this.needsProbe && !immediate && this.failures < FAILURE_THRESHOLD) return;
     this.state = 'paused';
-    this.resumeAt = Math.max(this.resumeAt, now + this.options.brazeRecoveryDelayMs);
+    this.resumeAt = Math.max(this.resumeAt, now + MIN_RECOVERY_MS);
     logger.warn('Braze price alert reservations paused: %o', { status, networkError, resumeAt: this.resumeAt });
   }
 }

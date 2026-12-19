@@ -60,7 +60,7 @@ globally. Restrict origin access and have ingress set authoritative forwarding h
   limit, edits and repeated saves still work, but new alerts and re-enables return `PRICE_ALERTS_LIMIT`.
   Lowering the setting preserves existing rules. The app enforces its watchlist limit independently.
 - **Threshold.** Send a number from `priceAlertsOpts.thresholds` and a supported fiat code. For example,
-  `0.1` means a 0.1% move. A fresh CoinGecko quote qualifies when
+  `10` means a 10% move. A fresh CoinGecko quote qualifies when
   `abs(change24hPct) >= thresholdPct` in that fiat, including for stablecoins. An already qualifying market
   can trigger a new rule immediately and trigger again after cooldown. [Supported fiat codes](src/lib/common/defaults.ts#L471)
 - **Cooldown.** MongoDB first reserves a rule for 24 hours. Edits, pauses, re-enabling, and fiat or
@@ -87,12 +87,19 @@ to compute the same hash. Liquid calls [`abort_message`](https://www.braze.com/d
 unless that exact pair appears in the list. A device that matches only another profile's entry cannot
 receive the push. The worker keeps raw IDs out of the template and keeps hashes out of metadata, links and analytics.
 
+The worker estimates [rendered size](https://www.braze.com/docs/user_guide/channels/push/create_a_push_message/message_and_image_formats)
+before reserving. Each serialized platform message has a 3,800-byte UTF-8 budget including the link,
+extras, campaign and variation IDs. The Liquid guard emits no content on a match, so the raw request
+can exceed 4,096 bytes. If needed, BWS limits the display name to 64 Unicode code points. It skips
+messages that still exceed the budget without claiming cooldowns. Only device tests can verify the
+final payload with Braze overhead and actual delivery.
+
 Apple and Android show the configured threshold in the notification text. Their `extra` fields include
 `notification_type=price_alert`, `assetKey`, `currencyAbbreviation`, token `chain` and `tokenAddress` when
 applicable, `name`, `symbol`, `thresholdPct`, signed `change24hPct`, `direction`, fiat `code`, `price`,
 `observedAt` and `sentAt` (Unix milliseconds), and `observationId`. A native `custom_uri` looks like
 `bitpay://exchange-rate?currencyAbbreviation=btc&notification_type=price_alert&code=USD&thresholdPct=5&direction=up&sentAt=1800000000000`. Decode query
-values and route tokens by chain and address. Current app routing covers default coins.
+values and route tokens by chain and address. Use the exact token contract even when symbols match.
 
 ### Analytics
 
@@ -140,8 +147,8 @@ If Braze reuses the same ID, the old rules can still reach that device.
 Pausing an alert set affects only that identity's rules.
 Signed requests remain valid indefinitely, so an old registration can restore earlier settings.
 
-App UI, BWC methods, token routing, replaying failed messages, destination verification, client analytics, geographic
-policy, CoinGecko Demo keys, account sync and orphan cleanup are deferred.
+Registration updates have no version check. Destination ownership checks, orphan cleanup, geographic
+policy and cross-device Watchlist sync remain separate rollout considerations.
 
 ## Configuration and rollout
 
@@ -169,8 +176,8 @@ disables. New asset lookups run outside the lock, and the API rechecks capacity 
   set to `false`. Notifications already accepted by Braze can still arrive.
 
 For deployments that launch processes individually, compile BWS and run
-`node ts_build/src/pricealertsservice/pricealertsservice.js` alongside the API. One worker normally suffices.
-Each additional worker polls CoinGecko independently.
+`node ts_build/src/pricealertsservice/pricealertsservice.js` alongside the API. Run **one active worker**, including during deploys.
+The circuit breaker and market cursors are local to the process. MongoDB enforces cooldowns across workers.
 
 The enabled worker validates CoinGecko and Braze settings locally before connecting to MongoDB.
 Set `coinGecko.api` to an absolute HTTP or HTTPS base URL such as `https://api.coingecko.com/api`.
@@ -216,45 +223,27 @@ db.price_alert_rules.updateMany(
 
 ### Polling behavior
 
-The worker scans one market and fiat currency at a time. All markets in a poll share one delivery pool.
-The poll interval defaults to 60,000 ms. Paging, batching, concurrency, provider timeouts and
-recovery limits are internal constants.
+The worker starts a non-overlapping poll every `pollIntervalMs` (default 60,000 ms). It discovers
+eligible provider ID and fiat pairs, rotates the starting market before grouping CoinGecko IDs,
+and fetches up to two batches of 100 IDs concurrently. It uses CoinGecko's rolling 24-hour
+percentage, rejects invalid observations and allows at most five minutes of age and 30 seconds
+of clock skew into the future. A failed price request skips its batch.
 
-Full batches enter the send queue immediately. The first pending alert starts a shared timer.
-The worker queues partial batches when the timer fires, the outstanding limit is reached or the poll
-ends, including on errors. A queued batch can still accept matching alerts until it fills or starts
-sending. Adding recipients preserves its queue position and the original timer deadline.
-Batches can span market turns. An outstanding limit below the configured batch size also limits
-batch size. Smaller limits reduce the number of cooldowns exposed to a crash or outage.
+Each qualifying market gets a turn of up to 100 candidates in rule ID order. Full pages get another
+turn in the same poll using the same quote, after the other markets. A cursor advances only after the
+entire page is evaluated, wraps once at the original starting point and survives interrupted polls.
+An interrupted page can be read again. MongoDB excludes rules already on cooldown.
 
-The worker excludes rules on cooldown from market discovery and the minimum threshold calculation.
-If no eligible markets remain, it skips CoinGecko for that poll. A turn ends when either the
-candidate limit or the reservation limit is reached. Every qualifying market and currency gets
-a turn before capped pairs resume using the same quote. The worker rotates the first market
-between polls and visits each candidate at most once per poll. Buffered rules consume no delivery
-slots or cooldowns.
+Batches stay within a page. One producer waits for one of four HTTP slots, reloads registrations
+and checks the quote before claiming each rule and destination sequentially. MongoDB rechecks
+rule eligibility at write time. The worker checks freshness again before submitting, then prepares
+the next batch while sends are in flight. Expiry, an open circuit or a database failure cancels
+unsent claims. An ordinary rule conflict skips that recipient. A destination conflict preserves the
+losing rule's cooldown. After an uncertain destination write only the confirmed rule claim is released.
 
-The worker looks up registrations for as many rules as it has free slots. After a batch with no
-reservations, it quadruples the lookup size, up to 100, and allows the next rule read to grow with it.
-After a successful reservation the next lookup returns to the available slot count.
-
-When the pool fills, the worker keeps the remaining rules and reloads their registrations after
-waiting. It rechecks quote freshness and MongoDB verifies rule eligibility before claiming cooldowns.
-A preference change after a reservation can still miss that send.
-
-If a quote expires, the next poll resumes at the first unprocessed candidate with a fresh quote.
-A movement that reverses between polls can be missed. The queue is in memory. A crash can leave up
-to 200 recipients per worker on cooldown without a confirmed send.
-
-Polls run one at a time. A database error, including a failed suppression write or cooldown release,
-stops new reservations.
-Analytics failures alone do not stop the poll. The worker waits for outstanding requests and
-cooldown releases before flushing analytics and ending the poll.
-The next poll starts `pollIntervalMs` after the previous start, or immediately after a successful overrun.
-After a database error or an empty poll the worker waits a full interval from the end. If a Braze pause
-overlaps a database error, the next poll waits for both delays to expire. A CoinGecko 429 or timeout
-skips the affected price batch. Braze outcomes are logged as accepted, rejected or unknown. An accepted
-response can include a dispatch ID and a count of nonfatal diagnostics.
+Polls drain sends and cleanup, then initiate analytics flushing. An overrun can start the next poll
+immediately. An empty poll or database error waits a full interval after completion. When database
+and Braze delays overlap, both must elapse. A reversal before a fresh poll can eliminate a trigger.
 
 ### Braze outages
 
@@ -269,8 +258,7 @@ Each failed batch counts once, regardless of how many devices it targets. Analyt
 and wallet notifications are independent.
 
 When the circuit opens, the worker stops sending immediately and releases reservations for every
-unsent alert. This includes partial batches, queued batches and reservations that finish during
-the pause. Cancellations produce no Braze request, delivery outcome or analytics event.
+unsent alert. This includes reservations that finish during the pause. Cancellations produce no Braze request, delivery outcome or analytics event.
 
 For requests already in flight, the worker releases cooldowns only for [explicit rejections](https://www.braze.com/docs/api/errors)
 (HTTP 400, 401, 403, 404, 413, 415 or 429) with no transport error, success message or dispatch ID.
@@ -283,15 +271,15 @@ The writes are separate. A crash or database failure during cleanup can leave a 
 
 The pause applies only to the current worker. Other workers do not share its retry deadline.
 In-flight responses can extend the pause but cannot end it early.
-Unreserved rules remain eligible. The worker waits at least 60 seconds by default, honoring longer
+Unreserved rules remain eligible. The worker waits at least 60 seconds, honoring longer
 `Retry-After` delays. For HTTP 429 it honors Braze's `X-RateLimit-Retry-After` in seconds, including
 zero. Only a missing or invalid value falls back to `X-RateLimit-Reset` in Unix seconds.
-The configured minimum wait still applies.
+The 60-second minimum still applies.
 
 The worker fetches fresh prices and immediately sends the next qualifying alert alone as a recovery probe.
 It waits for Braze to accept that request before resuming batching. A failed probe starts
-another pause. The worker remembers each rejected rule ID until the poll ends, even if a fiat edit
-moves the rule into another market in the same poll. A released rule can qualify on a later poll
+another pause. The worker remembers each rejected rule and profile/device/asset tuple
+until the poll ends, even across identity, fiat and threshold changes. A released rule can qualify on a later poll
 using a fresh quote and the current settings.
 The worker never replays the old message. Restarting a worker clears its in-memory circuit breaker.
 
@@ -301,7 +289,7 @@ Run `npm run compile`, `npm run lint` and `npm test` in BWS with MongoDB 3.6.23 
 For the price-alert tests alone, run `../../node_modules/.bin/mocha 'ts_build/test/pricealerts/*.test.js'` after compiling.
 
 For internal testing, use two push-enabled devices on the same test Braze profile with distinct app keys.
-Save a 0.1% alert on just one device for an asset already moving by at least that much over 24 hours.
+Enable the internal threshold and save a 0.1% alert on just one device for an asset already moving by at least that much over 24 hours.
 Verify the next eligible poll targets that device and the notification opens the asset. Use a different
 asset to repeat the test during the normal 24-hour cooldown.
 
@@ -312,22 +300,3 @@ asset link on tap. Pause alerts on one device and verify the other can still rec
 Also test two profiles with two devices each. Set the same alert on one device per profile before
 the same poll. Confirm one request covers both profiles, only the two selected devices receive the
 message and neither displays Liquid or hashes. Repeat with both devices on one profile eligible.
-
-For a provider-only smoke check, leave the worker stopped and open `node` in the compiled BWS package.
-This checks BTC, ETH and USDC in USD and COP for a positive price, numeric 24-hour change and a source
-timestamp within the default five-minute freshness window. Each valid pair prints its price and change.
-
-```js
-const { CoinGeckoService } = require('./ts_build/src/externalservices/coingecko');
-const { readPriceObservation } = require('./ts_build/src/lib/pricealerts/worker');
-const ids = ['bitcoin', 'ethereum', 'usd-coin'];
-const codes = ['USD', 'COP'];
-const quotes = await new CoinGeckoService(null).priceAlertPrices(ids, codes);
-for (const id of ids) {
-  for (const code of codes) {
-    const { observation, reason } = readPriceObservation(id, code, quotes?.[id], Date.now(), 300_000);
-    if (reason) throw new Error(id + '/' + code + ': ' + reason);
-    console.log(id, code, observation.price, observation.change24hPct);
-  }
-}
-```
