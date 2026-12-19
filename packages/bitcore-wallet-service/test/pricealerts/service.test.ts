@@ -106,8 +106,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     sinon.stub(logger, 'info');
     sinon.stub(logger, 'error');
     sinon.stub(WalletService, 'getStorage').returns(storage);
-    resolve = sinon.stub(CoinGeckoService.prototype, 'resolvePriceAlertAsset').callsFake(async query => {
-      const selector = canonicalCoinGeckoAsset(query);
+    resolve = sinon.stub(CoinGeckoService.prototype, 'resolvePriceAlertAsset').callsFake(async selector => {
       return { ...selector, providerId: selector.coin === 'eth' ? 'ethereum' : 'bitcoin', name: selector.coin === 'eth' ? 'Ethereum' : 'Bitcoin', symbol: (selector.coin || 'TOKEN').toUpperCase() };
     });
     provider = new CoinGeckoService(storage);
@@ -117,7 +116,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     delivery = {
       send: sinon.stub().callsFake(async items => { sent.push(...items); }),
       // The storage tests observe the exact reservation order, one recipient at a time.
-      createPool: () => new PriceAlertDeliveryPool(priceAlertOptions({ brazeBatchSize: 1 }), delivery.send)
+      createPool: () => new PriceAlertDeliveryPool({ ...options(), brazeBatchSize: 1 }, delivery.send)
     };
   });
   afterEach(() => {
@@ -190,12 +189,13 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       await call(api(), 'get', '/v1/pricealerts/').expect(200);
     });
 
-    it('replaces imported thresholds and ignores worker-only overrides', async () => {
-      const app = start({ thresholds: [7], brazeTimeoutMs: 0 });
+    it('ignores an API-only threshold override', async () => {
+      const app = start({ thresholds: [7] });
       await register();
       const path = '/v1/pricealerts/?coin=btc';
-      await call(app, 'put', path, { thresholdPct: 10, code: 'USD' }).expect(400);
-      await call(app, 'put', path, { thresholdPct: 7, code: 'USD' }).expect(200);
+      await call(app, 'put', path, { thresholdPct: 10, code: 'USD' }).expect(200);
+      await call(app, 'put', path, { thresholdPct: 7, code: 'USD' }).expect(400);
+      await call(app, 'put', path, { thresholdPct: 0.1, code: 'USD' }).expect(400);
     });
 
     it('overrides the rule limit while inheriting unspecified thresholds', async () => {
@@ -211,8 +211,8 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
 
   describe('configurable thresholds', () => {
     for (const change of [0.1, -0.1]) {
-      it(`accepts 0.1% by default and sends at ${change}% with the normal cooldown`, async () => {
-        delete config.priceAlertsOpts;
+      it(`accepts an explicitly enabled 0.1% threshold and sends at ${change}% with the normal cooldown`, async () => {
+        config.priceAlertsOpts = priceAlertOptions({ thresholds: [0.1, 5, 10, 15, 20] });
         const app = api();
         await call(app, 'put', '/v1/pricealerts/registration/', registerBody).expect(200);
         const saved = await call(app, 'put', '/v1/pricealerts/?coin=btc', { thresholdPct: 0.1, code: 'USD' }).expect(200);
@@ -225,7 +225,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         sender.request = push as unknown as typeof sender.request;
         const analytics = new PriceAlertAnalytics();
         const track = sinon.spy(analytics, 'track');
-        const w = new PriceAlertWorker(db, provider, sender, options(), analytics);
+        const w = new PriceAlertWorker(db, provider, sender, config.priceAlertsOpts, analytics);
         prices.resolves(market(0.0999));
         await w.poll();
         expect(push.called).to.equal(false);
@@ -272,6 +272,14 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       await call(app, 'put', '/v1/pricealerts/?coin=btc', { thresholdPct: 5, code: 'USD' }).expect(200);
       await w.poll();
       expect(sent.map(item => item.rule.alertSetId)).to.deep.equal(['standard', owner()]);
+    });
+
+    it('removes a retired threshold without a provider lookup', async () => {
+      await register();
+      await rule(owner(), 'USD', 0.1);
+      await call(api(), 'delete', '/v1/pricealerts/?coin=btc').expect(200, { disabled: true });
+      expect(await db.listRules(owner())).to.be.empty;
+      expect(resolve.called).to.equal(false);
     });
 
     it('avoids scanning a market below its lowest enabled threshold', async () => {
@@ -322,7 +330,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     });
 
     it('serves the API independently of worker campaign and timer settings', async () => {
-      config.priceAlertsOpts = { ...options(), campaignId: 'campaign', brazeTimeoutMs: 2_147_483_648 };
+      config.priceAlertsOpts = { ...options(), campaignId: 'campaign', pollIntervalMs: 2_147_483_648 };
       await call(api(), 'get', '/v1/pricealerts/').expect(200);
     });
   });
@@ -508,6 +516,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       const assetKey = 'token:eth:0x' + address;
       await register();
       await call(app, 'put', path + first, { thresholdPct: 5, code: 'USD' }).expect(200);
+      expect(resolve.firstCall.args[0]).to.deep.equal({ assetKey, chain: 'eth', tokenAddress: '0x' + address });
       const original = await db.getRule(owner(), assetKey);
       const edit = await call(app, 'put', path + second, { thresholdPct: 20, code: 'USD' }).expect(200);
       expect(edit.body).to.include({ tokenAddress: '0x' + address, assetKey, thresholdPct: 20 });
@@ -538,7 +547,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     it('accepts only the native selector and sends a single notification', async () => {
       const app = api();
       await register();
-      resolve.callsFake(async query => ({ ...canonicalCoinGeckoAsset(query), ...usdc }));
+      resolve.callsFake(async query => ({ ...query, ...usdc }));
       await call(app, 'put', '/v1/pricealerts/?coin=arc', body).expect(200);
       for (const token of [address, address.slice(2)]) {
         await call(app, 'put', path + token, body)
@@ -606,7 +615,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     resolve.callsFake(async query => {
       if (resolve.callCount === 2) release();
       await ready;
-      return { ...asset, ...canonicalCoinGeckoAsset(query) };
+      return { ...asset, ...query };
     });
     const body = { thresholdPct: 10, code: 'USD' };
     const responses = await Promise.all(['btc', 'eth'].map(coin =>
@@ -925,7 +934,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       if (ids[0] === 'market1') throw { code: 'ETIMEDOUT' };
       return { [ids[0]]: market().bitcoin };
     });
-    await new PriceAlertWorker(db, provider, delivery, priceAlertOptions({ ...options(), coinGeckoBatchSize: 1 })).poll();
+    await new PriceAlertWorker(db, provider, delivery, { ...options(), coinGeckoBatchSize: 1 }).poll();
     expect(maximum).to.equal(2); expect(prices.callCount).to.equal(4); expect(sent.length).to.equal(2);
   });
   it('does no work with either switch off and keeps a disabled daemon idle', async () => {
@@ -1280,7 +1289,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     // next event-loop turn, so the worker has enqueued it when the test resumes.
     function holdPushes(overrides = {}) {
       // Default to individual callbacks for tests that release one delivery slot at a time.
-      const opts = priceAlertOptions({ brazeBatchSize: 1, ...overrides });
+      const opts = { ...options(), brazeBatchSize: 1, ...overrides };
       const sender = new PriceAlertDelivery(opts, braze);
       const pending: Array<(statusCode?: number, headers?: Record<string, string>) => void> = [];
       let hold = true;
@@ -1314,7 +1323,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     describe('batched device delivery', () => {
       it('tracks the remaining recipients when the first event in an accepted batch throws', async () => {
         await seed([3]);
-        const opts = priceAlertOptions({ brazeBatchWaitMs: 60_000 });
+        const opts = { ...options(), brazeBatchWaitMs: 60_000 };
         const sender = new PriceAlertDelivery(opts, braze);
         const http = sinon.stub().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
         sender.request = http as unknown as typeof sender.request;
@@ -2256,7 +2265,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       }
     }
     prices.callsFake(async ids => Object.fromEntries(ids.map(id => [id, market().bitcoin])));
-    const w = new PriceAlertWorker(db, provider, delivery, priceAlertOptions({ ...options(), coinGeckoBatchSize: 1 }));
+    const w = new PriceAlertWorker(db, provider, delivery, { ...options(), coinGeckoBatchSize: 1 });
     w.pageSize = 2; w.maxReservationsPerMarket = 1;
     await w.poll();
     expect(sent.map(item => item.observation.providerId)).to.deep.equal(['a', 'b', 'c', 'd', 'e', 'a', 'a']);
@@ -2351,7 +2360,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       it(`preserves database backoff when a ${recoveryMs}ms Braze pause starts during drain`, async () => {
         for (const id of ['a', 'b', 'c']) { await register(id); await rule(id); }
         const timer = useTimerClock();
-        const opts = priceAlertOptions({ pollIntervalMs: 60_000, brazeRecoveryDelayMs: recoveryMs, brazeBatchSize: 1 });
+        const opts = { ...options(), pollIntervalMs: 60_000, brazeRecoveryDelayMs: recoveryMs, brazeBatchSize: 1 };
         const sender = new PriceAlertDelivery(opts, braze);
         const http = sinon.stub();
         http.onThirdCall().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
@@ -2412,7 +2421,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       await register(); await rule();
       await register('second'); await rule('second');
       const timer = useTimerClock();
-      const opts = priceAlertOptions({ pollIntervalMs: 1000, brazeBatchSize: 1 });
+      const opts = { ...options(), pollIntervalMs: 1000, brazeBatchSize: 1 };
       const sender = new PriceAlertDelivery(opts, braze);
       const http = sinon.stub();
       http.onFirstCall().callsFake((_req, cb) => cb(null, {
@@ -2442,7 +2451,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         await register(); await rule();
         const timer = useTimerClock();
         prices.callsFake(async () => { clock.tick(duration); return market(); });
-        const w = new PriceAlertWorker(db, provider, delivery, priceAlertOptions({ ...options(), pollIntervalMs: 1000 }));
+        const w = new PriceAlertWorker(db, provider, delivery, { ...options(), pollIntervalMs: 1000 });
         const poll = sinon.spy(w, 'poll');
         try {
           w.start();
@@ -2469,7 +2478,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
           if (failure === 'timeout') throw { code: 'ETIMEDOUT' };
           return original;
         });
-        const w = new PriceAlertWorker(db, provider, delivery, priceAlertOptions({ ...options(), pollIntervalMs: 1000, maxSourceAgeMs: 100 }));
+        const w = new PriceAlertWorker(db, provider, delivery, { ...options(), pollIntervalMs: 1000, maxSourceAgeMs: 100 });
         const poll = sinon.spy(w, 'poll');
         try {
           w.start(); expect(await poll.firstCall.returnValue).to.equal('complete');
@@ -2524,7 +2533,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     it('preserves database backoff when releasing a rejected batch fails during drain', async () => {
       await register(); await rule();
       const timer = useTimerClock();
-      const opts = priceAlertOptions({ brazeRecoveryDelayMs: 2000 });
+      const opts = { ...options(), brazeRecoveryDelayMs: 2000 };
       const sender = new PriceAlertDelivery(opts, braze);
       sender.request = sinon.stub().callsArgWith(1, null, { statusCode: 429 }) as unknown as typeof sender.request;
       const release = sinon.stub(db, 'releaseReservations').rejects(new Error('release unavailable'));
@@ -2569,7 +2578,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
       markets.onFirstCall().callsFake(async () => { clock.tick(1200); throw new Error('discovery failed'); });
       markets.onSecondCall().resolves([]);
       const reserve = sinon.spy(db, 'reserve');
-      const w = new PriceAlertWorker(db, provider, delivery, priceAlertOptions({ ...options(), pollIntervalMs: 1000 }));
+      const w = new PriceAlertWorker(db, provider, delivery, { ...options(), pollIntervalMs: 1000 });
       const poll = sinon.spy(w, 'poll');
       try {
         w.start(); expect(await poll.firstCall.returnValue).to.equal('error');
@@ -2593,7 +2602,7 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
         if (++count === 6) { clock.tick(1200); throw new Error('continuation write failed'); }
         return original(...args);
       });
-      const w = new PriceAlertWorker(db, provider, delivery, priceAlertOptions({ ...options(), pollIntervalMs: 1000 }));
+      const w = new PriceAlertWorker(db, provider, delivery, { ...options(), pollIntervalMs: 1000 });
       w.pageSize = 3; w.maxReservationsPerMarket = 2;
       const poll = sinon.spy(w, 'poll');
       try {
@@ -2630,29 +2639,14 @@ describe('Price alert primary reads and configuration', () => {
       expect(call.args[1].readPreference).to.equal('primary');
     }
   });
-  it('defaults both switches on and rejects unbounded/invalid numeric settings', () => {
-    expect(priceAlertOptions()).to.include({ enabled: true, workerEnabled: true, coinGeckoBatchSize: 100, maxEnabledRules: 20,
-      maxReservationsPerMarket: 48, maxCandidatesPerMarket: 100, maxOutstandingDeliveries: 200, brazeConcurrency: 4,
-      brazeBatchSize: 50, brazeBatchWaitMs: 1000,
-      brazeFailureThreshold: 5, brazeRecoveryDelayMs: 60_000 });
-    for (const options of [{ coinGeckoBatchSize: 516 }, { maxEnabledRules: 0 }, { brazeConcurrency: NaN }, { pollIntervalMs: -1 },
-      { brazeBatchSize: 0 }, { brazeBatchSize: 51 }, { brazeBatchSize: 2.5 }, { brazeBatchWaitMs: 0 },
-      { brazeFailureThreshold: 0 }, { brazeFailureThreshold: 1.5 }, { brazeRecoveryDelayMs: 0 },
-      { maxCandidatesPerMarket: 0 }, { maxCandidatesPerMarket: 1.5 }, { maxCandidatesPerMarket: Infinity },
-      { maxReservationsPerMarket: 0 }, { maxReservationsPerMarket: 2.5 }, { maxOutstandingDeliveries: -1 },
-      { maxOutstandingDeliveries: Infinity }, { enabled: 'true' }]) {
-      expect(() => priceAlertOptions(options as any)).to.throw();
+  it('validates operational settings and ignores obsolete delivery overrides', () => {
+    expect(priceAlertOptions()).to.include({ enabled: true, workerEnabled: true, maxEnabledRules: 20, pollIntervalMs: 60000 });
+    expect(priceAlertOptions().thresholds).to.deep.equal([5, 10, 15, 20]);
+    expect(priceAlertOptions({ brazeBatchSize: 1000, brazeConcurrency: 9 } as any)).to.deep.equal(priceAlertOptions());
+    for (const invalid of [{ maxEnabledRules: 0 }, { maxEnabledRules: 1.5 }, { pollIntervalMs: -1 },
+      { pollIntervalMs: 2_147_483_648 }, { enabled: 'true' }, { workerEnabled: 1 }]) {
+      expect(() => priceAlertOptions(invalid as any)).to.throw();
     }
-    expect(priceAlertOptions({ coinGeckoBatchSize: 515 }).coinGeckoBatchSize).to.equal(515);
-  });
-  it('enforces the Node timer range only on options used as timer delays', () => {
-    const max = 2_147_483_647;
-    for (const key of ['pollIntervalMs', 'brazeTimeoutMs', 'brazeBatchWaitMs', 'brazeRecoveryDelayMs'] as const) {
-      expect(priceAlertOptions({ [key]: max })[key]).to.equal(max);
-      for (const delay of [max + 1, 30 * 24 * 3600 * 1000]) {
-        expect(() => priceAlertOptions({ [key]: delay })).to.throw(key);
-      }
-    }
-    expect(priceAlertOptions({ maxSourceAgeMs: max + 1 }).maxSourceAgeMs).to.equal(max + 1);
+    expect(priceAlertOptions({ pollIntervalMs: 2_147_483_647 }).pollIntervalMs).to.equal(2_147_483_647);
   });
 });

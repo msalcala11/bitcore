@@ -51,11 +51,11 @@ describe('Price alert asset resolution and current prices', () => {
   });
   it('takes token names/symbols from the single existing contract lookup', async () => {
     get.callsFake((_url, _opts, cb) => cb(null, { statusCode: 200, body: { id: 'usd-coin', name: 'USDC', symbol: 'usdc', asset_platform_id: 'ethereum' } }));
-    const resolved = await cg.resolvePriceAlertAsset({ chain: 'eth', tokenAddress: address.slice(2), coin: 'USDC' });
+    const resolved = await cg.resolvePriceAlertAsset(canonicalCoinGeckoAsset({ chain: 'eth', tokenAddress: address.slice(2), coin: 'USDC' }));
     expect(resolved).to.deep.equal({ assetKey: `token:eth:${address}`, ...token, providerId: 'usd-coin', name: 'USDC', symbol: 'USDC' });
     expect(get.callCount).to.equal(1);
     expect(get.firstCall.args[0]).to.include('/v3/coins/ethereum/contract/' + address);
-    try { await cg.resolvePriceAlertAsset({ ...token, coin: 'DAI' }); throw new Error('Expected mismatch'); }
+    try { await cg.resolvePriceAlertAsset(canonicalCoinGeckoAsset({ ...token, coin: 'DAI' })); throw new Error('Expected mismatch'); }
     catch (err) { expect(err.message).to.equal('tokenAddress does not match coin'); }
   });
   it('saves only the exact Solana mint returned for the requested chain', async () => {
@@ -83,15 +83,21 @@ describe('Price alert asset resolution and current prices', () => {
         platforms: { solana: address }, detail_platforms: { solana: { contract_address: detail } }
       };
       get.callsArgWith(2, null, { statusCode: 200, body });
-      const err = await cg.resolvePriceAlertAsset({ chain: 'sol', tokenAddress: sol }).catch(error => error);
+      const err = await cg.resolvePriceAlertAsset(canonicalCoinGeckoAsset({ chain: 'sol', tokenAddress: sol })).catch(error => error);
       expect(err.statusCode).to.equal(400);
     }
+  });
+  it('preserves supplied contract spelling on the existing market lookup', async () => {
+    const raw = address.slice(2).toUpperCase();
+    get.callsArgWith(2, null, { statusCode: 200, body: { id: 'usd-coin', symbol: 'usdc' } });
+    expect(await cg['resolveCoinGeckoId']('USDC', 'eth', raw)).to.equal('usd-coin');
+    expect(get.firstCall.args[0]).to.include('/ethereum/contract/' + raw);
   });
   it('rejects unsupported tokens, inconsistent platforms and missing names', async () => {
     for (const body of [{}, { id: 'token', symbol: 'T', name: 'Token', asset_platform_id: 'solana' }, { id: 'token', symbol: 'T' }]) {
       get.callsFake((_url, _opts, cb) => cb(null, { statusCode: 200, body }));
       let failed = false;
-      try { await cg.resolvePriceAlertAsset(token); } catch { failed = true; }
+      try { await cg.resolvePriceAlertAsset(canonicalCoinGeckoAsset(token)); } catch { failed = true; }
       expect(failed).to.equal(true);
     }
   });
@@ -121,7 +127,7 @@ describe('Price alert asset resolution and current prices', () => {
     expect(key).to.equal('cgPriceAlertMetadata:bitcoin');
     expect(metadata).to.deep.equal({ name: 'Bitcoin from CoinGecko', symbol: 'BTC' });
     cache.checkAndUseGlobalCache.callsFake((requested, _duration, cb) => cb(null, requested === key ? metadata : undefined));
-    expect(await cg.resolvePriceAlertAsset({ coin: 'BTC' })).to.deep.equal({
+    expect(await cg.resolvePriceAlertAsset(canonicalCoinGeckoAsset({ coin: 'BTC' }))).to.deep.equal({
       assetKey: 'native:btc', coin: 'btc', providerId: 'bitcoin', ...metadata
     });
     expect(get.callCount).to.equal(1);
@@ -130,7 +136,7 @@ describe('Price alert asset resolution and current prices', () => {
     for (const body of [[], [{ id: 'ethereum', name: 'Ethereum', symbol: 'eth' }],
       [{ id: 'bitcoin', name: ' ', symbol: 'btc' }], [{ id: 'bitcoin', name: 'Bitcoin' }]]) {
       get.callsFake((_url, _opts, cb) => cb(null, { statusCode: 200, body }));
-      const err = await cg.resolvePriceAlertAsset({ coin: 'btc' }).catch(error => error);
+      const err = await cg.resolvePriceAlertAsset(canonicalCoinGeckoAsset({ coin: 'btc' })).catch(error => error);
       expect(err.message).to.equal('CoinGecko asset metadata unavailable');
     }
     expect(cache.storeGlobalCache.called).to.equal(false);
@@ -358,7 +364,7 @@ describe('Price alert Braze delivery', () => {
   it('flushes sparse groups on one deadline and cancels the timer when the poll drains', async () => {
     const clock = sinon.useFakeTimers({ now, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     try {
-      const sender = new PriceAlertDelivery(priceAlertOptions({ brazeBatchWaitMs: 500 }), braze);
+      const sender = new PriceAlertDelivery({ ...priceAlertOptions(), brazeBatchWaitMs: 500 }, braze);
       const http = sinon.stub().callsArgWith(1, null, { statusCode: 201 }, { message: 'success' });
       sender.request = http as unknown as typeof sender.request;
       const pool = sender.createPool();
@@ -380,10 +386,10 @@ describe('Price alert Braze delivery', () => {
     } finally { clock.restore(); }
   });
   it('groups identical guarded messages into <=50 recipients with bounded concurrency and reporting IDs', async () => {
-    const settings = priceAlertOptions({
+    const settings = { ...priceAlertOptions(),
       brazeConcurrency: 2, maxOutstandingDeliveries: 121,
       campaignId: 'campaign', appleMessageVariationId: 'apple', androidMessageVariationId: 'android'
-    });
+    };
     const sender = new PriceAlertDelivery(settings, braze);
     let inflight = 0; let max = 0;
     const http = sinon.stub().callsFake((opts, cb) => {
@@ -403,7 +409,7 @@ describe('Price alert Braze delivery', () => {
     expect(log.firstCall.args[1]).to.include({ outcome: 'accepted', dispatchId: 'dispatch' });
   });
   it('flushes partial batches at capacity and counts all recipients until their request finishes', async () => {
-    const opts = priceAlertOptions({ brazeConcurrency: 1, maxOutstandingDeliveries: 5, brazeBatchSize: 2 });
+    const opts = { ...priceAlertOptions(), brazeConcurrency: 1, maxOutstandingDeliveries: 5, brazeBatchSize: 2 };
     const sender = new PriceAlertDelivery(opts, braze);
     const http = sinon.stub();
     sender.request = http as unknown as typeof sender.request;
@@ -434,7 +440,7 @@ describe('Price alert Braze delivery', () => {
   describe('queued batches', () => {
     const alert = (id: number, thresholdPct = 5) => ({ ...targeted(id), rule: { ...rule, thresholdPct } });
     const setup = (brazeBatchSize: number, maxOutstandingDeliveries = 10) => {
-      const opts = priceAlertOptions({ brazeConcurrency: 1, brazeBatchWaitMs: 500, brazeBatchSize, maxOutstandingDeliveries });
+      const opts = { ...priceAlertOptions(), brazeConcurrency: 1, brazeBatchWaitMs: 500, brazeBatchSize, maxOutstandingDeliveries };
       const sender = new PriceAlertDelivery(opts, braze);
       const http = sinon.stub();
       sender.request = http as unknown as typeof sender.request;

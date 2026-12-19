@@ -27,7 +27,7 @@ describe('Price alert daemon startup', function() {
         const { priceAlertOptions } = require(${JSON.stringify(require.resolve('../../src/lib/pricealerts/config'))});
         const assert = require('node:assert/strict');
         assert.deepEqual(priceAlertOptions(config.priceAlertsOpts).thresholds, [10, 20]);
-        assert.deepEqual(priceAlertOptions().thresholds, [0.1, 5, 10, 15, 20]);
+        assert.deepEqual(priceAlertOptions().thresholds, [5, 10, 15, 20]);
       `], { encoding: 'utf8', env: { ...process.env, BITCORE_CONFIG_PATH: dir, BWS_CONFIG_PATH: '/dev/null' } });
       expect(result.status, result.stderr).to.equal(0);
     } finally {

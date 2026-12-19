@@ -146,17 +146,15 @@ policy, CoinGecko Demo keys, account sync and orphan cleanup are deferred.
 
 `priceAlertsOpts.enabled` and `priceAlertsOpts.workerEnabled` both default to `true`. A deployment can
 omit the entire `priceAlertsOpts` block. Explicit values in deployment config take precedence at startup.
-For embedded deployments, `ExpressApp.start()` overrides `enabled`, `maxEnabledRules` and `thresholds`
-individually when supplied in `opts.priceAlertsOpts`. Omitted settings retain their configured values.
-[Configuration defaults](bws.example.config.js#L124-L145)
+Embedded deployments can override `enabled` and `maxEnabledRules` per API instance.
+The API and worker share the thresholds in [deployment configuration](bws.example.config.js).
 
-The default thresholds are `[0.1, 5, 10, 15, 20]` during internal push testing. Any signed app
-identity can save a 0.1% alert. The standard app choices remain 5%, 10%, 15% and 20%.
-An explicit `priceAlertsOpts.thresholds` replaces the entire list and must contain at least one
-number. All values must be positive and finite. Use the same list on the API and all workers.
+The production defaults are `[5, 10, 15, 20]`. The app preselects 10%. For internal testing
+only, set `priceAlertsOpts.thresholds` to `[0.1, 5, 10, 15, 20]` on both processes. The list
+replaces the defaults and must contain one or more positive finite numbers. Remove or gate
+the testing threshold and app gesture before public rollout.
 
-Before public rollout, restore `[5, 10, 15, 20]` and remove the app's testing gesture. Workers ignore
-rules whose thresholds are no longer configured, even during a larger move. Those rules remain
+Workers ignore rules whose thresholds are no longer configured, even during a larger move. Those rules remain
 listed and count toward the limit until disabled. They can be edited to a supported threshold.
 
 Use the same limit on all API instances. They share a MongoDB lock per alert set for saves and
@@ -218,18 +216,8 @@ db.price_alert_rules.updateMany(
 ### Polling behavior
 
 The worker scans one market and fiat currency at a time. All markets in a poll share one delivery pool.
-The following `priceAlertsOpts` settings accept positive integers and apply independently to each worker.
-
-| Setting | Default | What it limits |
-| --- | ---: | --- |
-| `maxReservationsPerMarket` | 48 | Successful reservations per market and currency before giving other pairs a turn. Skipped rules do not count. |
-| `maxCandidatesPerMarket` | 100 | Rules evaluated per market and currency per turn, including paused and skipped rules. |
-| `maxOutstandingDeliveries` | 200 | Total reserved device alerts being collected, queued or sent across all markets. |
-| `brazeConcurrency` | 4 | Simultaneous Braze push requests. Reservation cleanup uses the same slots. |
-| `brazeBatchSize` | 50 | Maximum matching device alerts per request (1–50). Use 1 to send individually. |
-| `brazeBatchWaitMs` | 1000 | Maximum time to collect partial batches before queuing them for delivery. |
-| `brazeFailureThreshold` | 5 | Consecutive failed push requests before the worker pauses new reservations. |
-| `brazeRecoveryDelayMs` | 60000 | Minimum wait before testing recovery with one eligible alert. |
+The poll interval defaults to 60,000 ms. Paging, batching, concurrency, provider timeouts and
+recovery limits are internal constants.
 
 Full batches enter the send queue immediately. The first pending alert starts a shared timer.
 The worker queues partial batches when the timer fires, the outstanding limit is reached or the poll
@@ -255,7 +243,7 @@ A preference change after a reservation can still miss that send.
 
 If a quote expires, the next poll resumes at the first unprocessed candidate with a fresh quote.
 A movement that reverses between polls can be missed. The queue is in memory. A crash can leave up
-to `maxOutstandingDeliveries` recipients per worker on cooldown without a confirmed send.
+to 200 recipients per worker on cooldown without a confirmed send.
 
 Polls run one at a time. A database error, including a failed suppression write or cooldown release,
 stops new reservations.

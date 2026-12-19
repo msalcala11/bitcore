@@ -126,19 +126,8 @@ module.exports = {
     enabled: true,
     workerEnabled: true,
     pollIntervalMs: 60000,
-    maxSourceAgeMs: 300000,
-    coinGeckoBatchSize: 100, // maximum 515
-    brazeTimeoutMs: 10000,
-    brazeConcurrency: 4, // simultaneous push requests per worker
-    brazeBatchSize: 50, // matching profile/device pairs per push request (1-50)
-    brazeBatchWaitMs: 1000, // maximum time to collect a partial batch before queueing it
-    brazeFailureThreshold: 5, // consecutive failed push requests before pausing
-    brazeRecoveryDelayMs: 60000, // minimum wait before trying one eligible alert
-    maxReservationsPerMarket: 48, // successful reservations per market/currency turn
-    maxCandidatesPerMarket: 100, // all rules evaluated per turn, including paused subscriptions
-    maxOutstandingDeliveries: 200, // buffered, queued and in-flight recipients across all markets
     maxEnabledRules: 20,
-    // thresholds: [5, 10, 15, 20], // Optional override. Defaults also include 0.1 during internal testing.
+    thresholds: [5, 10, 15, 20], // Internal testing only: explicitly add 0.1 to this list.
     campaignId: '',
     appleMessageVariationId: '',
     androidMessageVariationId: ''

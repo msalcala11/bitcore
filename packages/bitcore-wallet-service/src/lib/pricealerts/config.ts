@@ -4,6 +4,14 @@ export const PRICE_ALERT_DEFAULTS = {
   enabled: true,
   workerEnabled: true,
   pollIntervalMs: 60000,
+  maxEnabledRules: 20,
+  thresholds: [5, 10, 15, 20],
+  campaignId: '',
+  appleMessageVariationId: '',
+  androidMessageVariationId: ''
+};
+
+const WORKER_LIMITS = {
   maxSourceAgeMs: 300000,
   coinGeckoBatchSize: 100,
   brazeTimeoutMs: 10000,
@@ -14,16 +22,10 @@ export const PRICE_ALERT_DEFAULTS = {
   brazeRecoveryDelayMs: 60000,
   maxReservationsPerMarket: 48,
   maxCandidatesPerMarket: 100,
-  maxOutstandingDeliveries: 200,
-  maxEnabledRules: 20,
-  // Remove 0.1 after internal push testing.
-  thresholds: [0.1, 5, 10, 15, 20],
-  campaignId: '',
-  appleMessageVariationId: '',
-  androidMessageVariationId: ''
+  maxOutstandingDeliveries: 200
 };
 
-export type PriceAlertOptions = typeof PRICE_ALERT_DEFAULTS;
+export type PriceAlertOptions = typeof PRICE_ALERT_DEFAULTS & typeof WORKER_LIMITS;
 
 export interface PriceAlertBrazeTarget {
   readonly messagesSendUrl: string;
@@ -80,7 +82,7 @@ export function priceAlertAnalyticsTarget(settings?: {
 
 export function validatePriceAlertBrazeSettings(
   settings?: { pushServerUrlBraze?: unknown; authorizationKeyBraze?: unknown },
-  options: PriceAlertOptions = PRICE_ALERT_DEFAULTS
+  options: typeof PRICE_ALERT_DEFAULTS = PRICE_ALERT_DEFAULTS
 ): PriceAlertBrazeTarget {
   const messagesSendUrl = brazeEndpoint(settings?.pushServerUrlBraze, 'messages/send');
   if (!messagesSendUrl) {
@@ -102,8 +104,8 @@ export function validatePriceAlertBrazeSettings(
   return { messagesSendUrl, authorization: 'Bearer ' + key };
 }
 
-export function priceAlertOptions(opts: Partial<PriceAlertOptions> = {}): PriceAlertOptions {
-  const result = { ...PRICE_ALERT_DEFAULTS, ...opts };
+export function priceAlertOptions(opts: Partial<typeof PRICE_ALERT_DEFAULTS> = {}): PriceAlertOptions {
+  const result = { ...PRICE_ALERT_DEFAULTS, ...opts, ...WORKER_LIMITS };
   const thresholds = Array.isArray(result.thresholds) ? [...new Set(result.thresholds)] : [];
   if (!thresholds.length || thresholds.some(value => !Number.isFinite(value) || value <= 0)) {
     throw new Error('priceAlertsOpts.thresholds must be a nonempty array of positive finite percentages');
@@ -112,17 +114,11 @@ export function priceAlertOptions(opts: Partial<PriceAlertOptions> = {}): PriceA
   for (const key of ['enabled', 'workerEnabled']) {
     if (typeof result[key] !== 'boolean') throw new Error(`priceAlertsOpts.${key} must be boolean`);
   }
-  for (const key of ['pollIntervalMs', 'maxSourceAgeMs', 'coinGeckoBatchSize', 'brazeTimeoutMs', 'brazeConcurrency',
-    'brazeBatchSize', 'brazeBatchWaitMs', 'brazeFailureThreshold', 'brazeRecoveryDelayMs',
-    'maxReservationsPerMarket', 'maxCandidatesPerMarket', 'maxOutstandingDeliveries', 'maxEnabledRules']) {
+  for (const key of ['pollIntervalMs', 'maxEnabledRules']) {
     if (!Number.isSafeInteger(result[key]) || result[key] <= 0) {
       throw new Error(`priceAlertsOpts.${key} must be a positive integer`);
     }
   }
-  if (result.coinGeckoBatchSize > 515) throw new Error('priceAlertsOpts.coinGeckoBatchSize must be <= 515');
-  if (result.brazeBatchSize > MAX_BRAZE_BATCH_SIZE) throw new Error(`priceAlertsOpts.brazeBatchSize must be <= ${MAX_BRAZE_BATCH_SIZE}`);
-  for (const key of ['pollIntervalMs', 'brazeTimeoutMs', 'brazeBatchWaitMs', 'brazeRecoveryDelayMs'] as const) {
-    if (result[key] > MAX_TIMER_MS) throw new Error(`priceAlertsOpts.${key} must be <= ${MAX_TIMER_MS}`);
-  }
+  if (result.pollIntervalMs > MAX_TIMER_MS) throw new Error(`priceAlertsOpts.pollIntervalMs must be <= ${MAX_TIMER_MS}`);
   return result;
 }

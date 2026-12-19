@@ -117,7 +117,7 @@ export class PriceAlertService {
     // Resolve new assets outside the lock, then recheck capacity before writing.
     const saved = await saveIfResolved();
     if (saved) return saved;
-    const resolved = await this.provider.resolvePriceAlertAsset(query).catch(PriceAlertAssetError.rethrow);
+    const resolved = await this.provider.resolvePriceAlertAsset(selector).catch(PriceAlertAssetError.rethrow);
     return saveIfResolved(resolved);
   }
 
