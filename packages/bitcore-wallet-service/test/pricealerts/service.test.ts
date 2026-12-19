@@ -18,6 +18,7 @@ import logger from '../../src/lib/logger';
 import { PriceAlertAnalytics } from '../../src/lib/pricealerts/analytics';
 import { PriceAlertDelivery } from '../../src/lib/pricealerts/delivery';
 import { priceAlertOptions, validatePriceAlertBrazeSettings } from '../../src/lib/pricealerts/config';
+import type { PriceAlertRule } from '../../src/lib/model/pricealert';
 import type { PriceAlertOptions } from '../../src/lib/pricealerts/config';
 import { PriceAlertService } from '../../src/lib/pricealerts/service';
 import { PRICE_ALERT_COLLECTIONS, PRICE_ALERT_COOLDOWN_MS, PriceAlertStorage } from '../../src/lib/pricealerts/storage';
@@ -601,6 +602,48 @@ describe('Price alert API, persistence and worker (Mongo)', function() {
     await service.save(owner(), { coin: 'eth' }, { thresholdPct: 5, code: 'USD' });
     try { await service.save(owner(), { coin: 'btc' }, { thresholdPct: 5, code: 'USD' }); throw new Error('Expected limit'); }
     catch (err) { expect(err.code).to.equal('PRICE_ALERTS_LIMIT'); }
+  });
+
+  describe('delayed initial asset resolution', () => {
+    for (const [change, thresholdPct, code, disabled, status] of [
+      ['a newer threshold', 10, 'USD', false, 409],
+      ['a newer currency', 5, 'EUR', false, 409],
+      ['a newer save followed by deletion', 10, 'USD', true, 409],
+      ['deletion of an otherwise identical rule', 5, 'USD', true, 409],
+      ['an identical active rule', 5, 'USD', false, 200]
+    ] as const) {
+      it(`preserves ${change} across signed API instances`, async () => {
+        await register();
+        const other = api();
+        const path = '/v1/pricealerts/?coin=btc';
+        const writes = sinon.spy(PriceAlertStorage.prototype, 'saveRule');
+        let intervening: PriceAlertRule;
+        // Complete the competing mutations before returning the first lookup, without racing timers.
+        resolve.onFirstCall().callsFake(async () => {
+          await call(other, 'put', path, { thresholdPct, code }).expect(200);
+          if (disabled) await call(other, 'delete', path).expect(200, { disabled: true });
+          intervening = await db.getRule(owner(), asset.assetKey);
+          clock.tick(1000);
+          return { ...asset, providerId: 'old-provider', name: 'Old name' };
+        });
+
+        const response = await call(api(), 'put', '/v1/pricealerts/?coin=BTC', { thresholdPct: 5, code: 'usd' });
+        expect(intervening).to.include({ enabled: !disabled, thresholdPct, code });
+        expect(await db.getRule(owner(), asset.assetKey)).to.deep.equal(intervening);
+        expect(writes.callCount).to.equal(1);
+        expect(response.status).to.equal(status);
+        if (status === 200) {
+          expect(response.body).to.deep.equal({ assetKey: asset.assetKey, coin: 'btc', name: 'Bitcoin', symbol: 'BTC', thresholdPct, code });
+        } else {
+          expect(response.body).to.deep.equal({ error: 'Price alert changed during asset lookup' });
+        }
+        if (disabled) {
+          expect(await db.listRules(owner())).to.be.empty;
+          expect(await worker().poll()).to.equal('idle');
+          expect(sent).to.be.empty;
+        }
+      });
+    }
   });
 
   it('admits exactly one concurrent save for the 20th slot across API instances', async () => {

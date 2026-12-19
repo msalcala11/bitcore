@@ -42,6 +42,12 @@ x-signature: 30440220538d6d6136735a408cdf51e2134f43613c649c6920d6f9a2057fc41d058
 Disabled routes return HTTP 400 (`PRICE_ALERTS_DISABLED`). Invalid signatures return 401. Rule saves can return
 `PRICE_ALERTS_UNREGISTERED`, `PRICE_ALERTS_LIMIT` or a provider error such as HTTP 429.
 
+If another request saves the same asset during the initial CoinGecko lookup, the delayed PUT
+returns the stored rule without writing when it is active and the threshold and fiat match.
+A different or disabled rule wins and the delayed PUT returns HTTP 409. Refresh the list before
+deciding whether to submit another change. DELETE is a no-op if the rule has never been saved.
+In that case it cannot cancel an in-flight first save.
+
 The three mutations share **300 requests per IP per 10 minutes** on each API process. The limiter uses a
 single valid `CF-Connecting-IP` from an Express-trusted peer, otherwise `req.ip`. BWS enables `trust proxy`
 globally. Restrict origin access and have ingress set authoritative forwarding headers or strip untrusted ones.
@@ -233,6 +239,9 @@ Each qualifying market gets a turn of up to 100 candidates in rule ID order. Ful
 turn in the same poll using the same quote, after the other markets. For normal batches the cursor advances only after the
 entire page is evaluated, wraps once at the original starting point and survives interrupted polls.
 An interrupted page can be read again. MongoDB excludes rules already on cooldown.
+If successive quotes arrive close to expiry, scanning the same paused registrations at the start
+of a page can repeatedly leave too little time to submit the remaining batch. The worker releases
+confirmed unsent claims and retries on a later poll. A price move can reverse before a send fits.
 
 Batches stay within a page. One producer waits for one of four HTTP slots, reloads registrations
 and checks the quote before claiming each rule and destination sequentially. MongoDB rechecks

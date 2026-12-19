@@ -9,10 +9,10 @@ import type { PriceAlertRegistration, PriceAlertRule, ResolvedPriceAlertAsset } 
 
 const requiredRegistrationFields = ['externalUserId', 'priceAlertsEnabled', 'pushEnabled'];
 
-// Only selector validation and the market provider define public HTTP errors.
+// Only explicit asset errors expose their HTTP status and message.
 // Keep driver codes and internal error details out of the HTTP response.
 export class PriceAlertAssetError extends Error {
-  private constructor(readonly statusCode: number, message: string) {
+  constructor(readonly statusCode: number, message: string) {
     super(message);
   }
 
@@ -101,11 +101,15 @@ export class PriceAlertService {
 
     const saveIfResolved = (resolved?: ResolvedPriceAlertAsset) => this.storage.withRuleLock(ownerId, async () => {
       const current = await this.storage.getRule(ownerId, selector.assetKey);
+      // Only the second pass has a resolved asset. It may create a rule, never edit or re-enable one.
+      if (resolved && current) {
+        if (current.enabled && current.thresholdPct === body.thresholdPct && current.code === code) return publicRule(current);
+        throw new PriceAlertAssetError(409, 'Price alert changed during asset lookup');
+      }
       if (!current?.enabled && await this.storage.countEnabledRules(ownerId) >= this.options.maxEnabledRules) {
         throw new ClientError('PRICE_ALERTS_LIMIT', 'Maximum enabled price alerts reached');
       }
       if (!current && !resolved) return null;
-      // A competing save may have created this rule while CoinGecko was resolving it.
       const storedAsset = current ? {
         ...selector, providerId: current.providerId, name: current.name, symbol: current.symbol
       } : resolved;
