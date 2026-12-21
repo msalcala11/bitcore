@@ -91,9 +91,18 @@ describe('Price alert asset resolution and current prices', () => {
   });
   it('preserves supplied contract spelling on the existing market lookup', async () => {
     const raw = address.slice(2).toUpperCase();
-    get.callsArgWith(2, null, { statusCode: 200, body: { id: 'usd-coin', symbol: 'usdc' } });
+    get.callsArgWith(2, null, { statusCode: 200, body: { id: ' USD-Coin ', symbol: 'usdc' } });
     expect(await cg['resolveCoinGeckoId']('USDC', 'eth', raw)).to.equal('usd-coin');
     expect(get.firstCall.args[0]).to.include('/ethereum/contract/' + raw);
+  });
+  it('falls back if the snapshot cannot be read', async () => {
+    const findOne = sinon.stub().rejects(new Error('read failed'));
+    cache.db = { collection: () => ({ findOne }) };
+    get.callsArgWith(2, null, { statusCode: 200, body: { id: 'usd-coin', name: 'USD Coin', symbol: 'usdc' } });
+    const resolved = await cg.resolvePriceAlertAsset(canonicalCoinGeckoAsset(token));
+    expect(resolved.providerId).to.equal('usd-coin');
+    expect(get.callCount).to.equal(1);
+    expect(get.firstCall.args[0]).to.include('/v3/coins/ethereum/contract/' + address);
   });
   it('rejects unsupported tokens, inconsistent platforms and missing names', async () => {
     for (const body of [{}, { id: 'token', symbol: 'T', name: 'Token', asset_platform_id: 'solana' }, { id: 'token', symbol: 'T' }]) {
