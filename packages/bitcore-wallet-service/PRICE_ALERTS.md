@@ -59,7 +59,11 @@ globally. Restrict origin access and have ingress set authoritative forwarding h
   The chain and address identify a token. BWS stores one rule per app identity and asset. EVM addresses
   with or without `0x` resolve to the same lowercase, prefixed address. Solana stays case-sensitive.
   For new native alerts, BWS caches the CoinGecko name and symbol by market ID for 24 hours.
-  A cache miss requires one `/v3/coins/markets` request. Token alerts use the contract lookup.
+  A cache miss requires one `/v3/coins/markets` request. For a new token alert, BWS checks the exact
+  chain and contract in the asset metadata snapshot. Its private CoinGecko mapping must belong to
+  the same publication and be less than 24 hours old. Refresh becomes eligible after 23 hours.
+  BWS looks up the contract directly with CoinGecko if the snapshot has never been published,
+  the mapping is unusable or it expires during a delayed refresh.
   Edits, repeat saves and re-enabling reuse stored metadata without calling CoinGecko.
 - **Limit.** `priceAlertsOpts.maxEnabledRules` defaults to **20 enabled alerts per app identity**.
   Pausing notifications keeps those slots occupied. Disabling a rule frees a slot. At or above the
