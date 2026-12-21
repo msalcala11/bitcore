@@ -1,6 +1,8 @@
+import { promisify } from 'node:util';
 import { Validation } from '@bitpay-labs/crypto-wallet-core';
 import * as request from 'request';
 import config from '../config';
+import { readTokenMarket } from '../lib/assetmetadata';
 import { Constants } from '../lib/common/constants';
 import { Defaults } from '../lib/common/defaults';
 import logger from '../lib/logger';
@@ -26,6 +28,21 @@ type CoinMarketStats = {
 
 type FiatRatePoint = { ts: number; rate: number };
 
+type AssetMarket = {
+  marketId?: string;
+  marketCapUsd: number | null;
+  isStableCoin: boolean;
+  // Absent for unranked assets and snapshots published before classification.
+  isRehypothecated?: boolean;
+};
+type MarketIdentity = { id: string; name?: string; symbol?: string };
+type TokenMarket = Required<MarketIdentity>;
+export type AssetMetadata = {
+  native: Record<string, AssetMarket>;
+  tokens: Record<string, AssetMarket>;
+  tokenMarkets: Record<string, TokenMarket>;
+};
+
 type TokenListToken = {
   chainId: number;
   address: string;
@@ -50,6 +67,13 @@ type FiatRateDays = FiatRateNumericDays | typeof ALL_TIME_DAYS;
 const MAX_QUERY_PARAM_LENGTH = 64;
 
 const COIN_GECKO_REQUEST_TIMEOUT_MS = 15000;
+const MARKET_PAGE_SIZE = 250;
+const MAX_ENCODED_IDS_LENGTH = 6144;
+const KEYLESS_METADATA_DELAY_MS = 15_000;
+const MAX_METADATA_CONTRACT_LOOKUPS = 50;
+const PUBLICATION_MARGIN_MS = 30_000;
+const tokenListCacheKey = (name: string) => `cgTokenList:${name}`;
+const encodedIdLength = (id: string) => new URLSearchParams({ id }).toString().length;
 
 /**
  * Default market-stats / fiat-rates coins when the caller does not specify a coin.
@@ -167,10 +191,26 @@ function asNumberOrNull(value: any): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+function isProviderId(id: unknown): id is string {
+  return typeof id === 'string' && !!id && !/[,\s]/.test(id) && encodedIdLength(id) <= MAX_ENCODED_IDS_LENGTH;
+}
+
+function isRank(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
 function isValidTokenAddressForPlatform(tokenAddress: string, platformId: string): boolean {
   const chain = CHAIN_BY_COINGECKO_PLATFORM_ID[platformId];
   if (!chain) return false;
   return Validation.validateAddress(chain, 'mainnet', tokenAddress);
+}
+
+function metadataToken(platform: string, address: unknown) {
+  if (typeof address !== 'string' || !address) return;
+  const chain = CHAIN_BY_COINGECKO_PLATFORM_ID[platform];
+  const token = priceAlertToken(chain, address);
+  if (chain === Constants.EVM_CHAINS.ARC && token.tokenAddress === Constants.ARC.USDC_CONTRACT_ADDRESS) return;
+  if (isValidTokenAddressForPlatform(token.tokenAddress, platform)) return token;
 }
 
 // Shared local selector validation: disabling never needs a provider lookup.
@@ -196,12 +236,13 @@ export function canonicalCoinGeckoAsset(query: Record<string, unknown>, ignoreTo
   return { assetKey: `native:${sym}`, coin: sym };
 }
 
+function hasDisplayMetadata(value: { name?: string; symbol?: string }): value is { name: string; symbol: string } {
+  return typeof value?.name === 'string' && !!value.name.trim() && typeof value?.symbol === 'string' && !!value.symbol.trim();
+}
+
 function priceAlertMetadata(metadata?: { name?: string; symbol?: string }) {
-  if (typeof metadata?.name !== 'string' || !metadata.name.trim() ||
-      typeof metadata?.symbol !== 'string' || !metadata.symbol.trim()) {
-    throw badRequest('CoinGecko asset metadata unavailable');
-  }
-  return { name: metadata.name, symbol: metadata.symbol.toUpperCase() };
+  if (!hasDisplayMetadata(metadata)) throw badRequest('CoinGecko asset metadata unavailable');
+  return { name: metadata.name, symbol: metadata.symbol.trim().toUpperCase() };
 }
 
 export class CoinGeckoService {
@@ -268,9 +309,15 @@ export class CoinGeckoService {
     });
   }
 
-  private coinGeckoGetJson(url: string, headers: Record<string, string | undefined>): Promise<any> {
+  private coinGeckoGetJson(url: string, headers: Record<string, string | undefined>, deadline = Infinity): Promise<any> {
     return new Promise((resolve, reject) => {
-      this.request.get(url, { headers, json: true, timeout: COIN_GECKO_REQUEST_TIMEOUT_MS }, (err, data) => {
+      if (deadline <= Date.now()) return reject(new Error('CoinGecko metadata deadline reached'));
+      let timer: NodeJS.Timeout;
+      let settled = false;
+      const req = this.request.get(url, { headers, json: true, timeout: COIN_GECKO_REQUEST_TIMEOUT_MS }, (err, data) => {
+        if (settled) return; // Aborting a partial response can trigger a late socket error.
+        settled = true;
+        if (timer) clearTimeout(timer);
         const body = data?.body;
         const status = body?.status;
         const httpStatusCode = data?.statusCode;
@@ -302,6 +349,14 @@ export class CoinGeckoService {
 
         resolve(body);
       });
+      // The socket timeout resets as data arrives. Bound the entire refresh request.
+      if (!settled && Number.isFinite(deadline)) {
+        timer = setTimeout(() => {
+          settled = true;
+          reject(new Error('CoinGecko metadata deadline reached'));
+          req.abort();
+        }, deadline - Date.now());
+      }
     });
   }
 
@@ -311,7 +366,7 @@ export class CoinGeckoService {
     return (await this.resolveMarket(asset, tokenAddress?.trim())).id;
   }
 
-  private async resolveMarket(asset: PriceAlertAsset, marketAddress?: string): Promise<{ id: string; name?: string; symbol?: string }> {
+  private async resolveMarket(asset: PriceAlertAsset, marketAddress?: string, deadline?: number): Promise<MarketIdentity> {
     const { coin: sym, tokenAddress } = asset;
     if (!tokenAddress) return { id: DEFAULT_COINS[sym] };
 
@@ -322,10 +377,12 @@ export class CoinGeckoService {
       const url = this.cgUrl(
         `/v3/coins/${encodeURIComponent(platformId)}/contract/${encodeURIComponent(marketAddress ?? tokenAddress)}`
       );
-      const body = await this.coinGeckoGetJson(url, headers);
-      const id = (body?.id ?? '').toString().trim().toLowerCase();
-      if (!id) throw badRequest('Unsupported tokenAddress');
-      const tokenSymbol = (body?.symbol ?? '').toString().trim().toLowerCase();
+      const body = await this.coinGeckoGetJson(url, headers, deadline);
+      // Only the legacy market and rate endpoints normalize provider IDs.
+      const id = marketAddress ? (body?.id ?? '').toString().trim().toLowerCase() : body?.id;
+      if (!id || (!marketAddress && !isProviderId(id))) throw badRequest('Unsupported tokenAddress');
+      const symbol = marketAddress ? body?.symbol?.toString() : body?.symbol;
+      const tokenSymbol = typeof symbol === 'string' ? symbol.trim().toLowerCase() : '';
       if (sym && (!tokenSymbol || tokenSymbol !== sym)) throw badRequest('tokenAddress does not match coin');
       const tokenAssetPlatformId = (body?.asset_platform_id ?? '').toString().trim().toLowerCase();
       const platforms = body?.platforms;
@@ -356,7 +413,12 @@ export class CoinGeckoService {
   }
 
   async resolvePriceAlertAsset(asset: PriceAlertAsset): Promise<ResolvedPriceAlertAsset> {
-    const market = await this.resolveMarket(asset);
+    let market: MarketIdentity = asset.tokenAddress ? await readTokenMarket(this.storage, asset.assetKey) : undefined;
+    if (!isProviderId(market?.id) || !hasDisplayMetadata(market)) {
+      market = await this.resolveMarket(asset);
+    } else if (asset.coin && market.symbol.trim().toLowerCase() !== asset.coin) {
+      throw badRequest('tokenAddress does not match coin');
+    }
     const metadata = asset.tokenAddress ? priceAlertMetadata(market) : await this.withGlobalCache(
       `cgPriceAlertMetadata:${market.id}`, Defaults.COIN_GECKO_CACHE_DURATION, async () => {
         const headers = this.coinGeckoGetHeaders(this.coinGeckoGetCredentials().API_KEY);
@@ -410,17 +472,20 @@ export class CoinGeckoService {
     );
   }
 
-  private async fetchMarketRows(ids: string[], vsCurrency: string, headers: Record<string, string | undefined>) {
-    const marketsUrl = this.cgUrl('/v3/coins/markets', {
+  private marketRowsUrl(ids: string[], vsCurrency: string, includeRehypothecated?: boolean) {
+    return this.cgUrl('/v3/coins/markets', {
       vs_currency: vsCurrency,
       ids: ids.join(','),
+      include_rehypothecated: includeRehypothecated,
       order: 'market_cap_desc',
-      per_page: 250,
+      per_page: MARKET_PAGE_SIZE,
       page: 1,
       sparkline: false
     });
+  }
 
-    const marketsBody = await this.coinGeckoGetJson(marketsUrl, headers);
+  private async fetchMarketRows(ids: string[], vsCurrency: string, headers: Record<string, string | undefined>) {
+    const marketsBody = await this.coinGeckoGetJson(this.marketRowsUrl(ids, vsCurrency), headers);
     if (!Array.isArray(marketsBody)) throw new Error('Could not get market data');
 
     const marketById = new Map<string, any>();
@@ -563,6 +628,203 @@ export class CoinGeckoService {
     return out;
   }
 
+  // A single provider ID can represent several contracts. Never join by ticker.
+  async fetchAssetMetadata(deadline = Infinity): Promise<AssetMetadata> {
+    const { API_KEY } = this.coinGeckoGetCredentials();
+    const headers = this.coinGeckoGetHeaders(API_KEY);
+    const list = await this.coinGeckoGetJson(this.cgUrl('/v3/coins/list', { include_platform: true }), headers, deadline);
+    if (!Array.isArray(list)) throw new Error('Invalid CoinGecko coin list');
+    // Keyless requests share an IP quota. Space only this background job's
+    // subsequent calls, leaving user requests and price alert polling alone.
+    const delay = API_KEY ? 0 : KEYLESS_METADATA_DELAY_MS;
+    const pace = async () => {
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    };
+    const optionalDeadline = deadline - PUBLICATION_MARGIN_MS;
+    const getNext = async (url: string, optional = false) => {
+      if (delay && Date.now() + delay >= deadline) throw new Error('CoinGecko metadata deadline reached');
+      await pace();
+      return this.coinGeckoGetJson(url, headers, optional ? optionalDeadline : deadline);
+    };
+
+    const platforms = Object.keys(CHAIN_BY_COINGECKO_PLATFORM_ID);
+    const contracts = new Map<string, string | null>();
+    const marketsById = new Map<string, TokenMarket>();
+    for (const coin of list) {
+      const id = coin?.id;
+      if (!isProviderId(id) || !coin.platforms) continue;
+      if (hasDisplayMetadata(coin)) marketsById.set(id, { id, name: coin.name, symbol: coin.symbol });
+      for (const platform of platforms) {
+        const token = metadataToken(platform, coin.platforms[platform]);
+        if (!token) continue;
+        const previous = contracts.get(token.assetKey);
+        // Once ambiguous, a contract stays excluded regardless of list order.
+        contracts.set(token.assetKey, previous === undefined || previous === id ? id : null);
+      }
+    }
+    const ids = new Set(DEFAULT_IDS);
+    for (const id of contracts.values()) if (id) ids.add(id);
+    if (![...contracts.values()].some(Boolean)) throw new Error('CoinGecko returned no supported token contracts');
+
+    // Fetch sequentially to preserve keyless pacing. Categories can share IDs.
+    const stablecoins = await this.fetchStablecoinIds('stablecoins', getNext);
+    const bridged = await this.fetchStablecoinIds('bridged-stablecoins', getNext);
+    for (const id of bridged) stablecoins.add(id);
+    const markets = new Map<string, AssetMarket>();
+    const marketData = (marketId: string, row?: Record<string, unknown>): AssetMarket => {
+      const cap = asNumberOrNull(row?.market_cap);
+      const market: AssetMarket = {
+        marketId,
+        marketCapUsd: cap !== null && cap >= 0 ? cap : null,
+        isStableCoin: stablecoins.has(marketId)
+      };
+      // Only a rank in the inclusive list plus an explicit null standard rank identifies a derivative.
+      if (isRank(row?.market_cap_rank)) market.isRehypothecated = false;
+      else if (row?.market_cap_rank === null && isRank(row.market_cap_rank_with_rehypothecated)) {
+        market.isRehypothecated = true;
+      }
+      return market;
+    };
+    const fetchBatch = async (batch: string[], { optional = false } = {}) => {
+      const rows = await getNext(this.marketRowsUrl(batch, 'usd', true), optional);
+      if (!Array.isArray(rows) || !rows.length) throw new Error('Invalid CoinGecko market batch');
+      const missing = new Set(batch);
+      for (const row of rows) {
+        if (!missing.delete(row?.id)) {
+          if (optional) continue;
+          throw new Error('Invalid or repeated CoinGecko market ID');
+        }
+        markets.set(row.id, marketData(row.id, row));
+      }
+      for (const id of missing) markets.set(id, marketData(id));
+    };
+    for (const batch of this.priceIdBatches(ids)) await fetchBatch(batch);
+
+    // Optional lookups run last so a rate limit cannot block the main snapshot.
+    // Reserve time for the entire next request and publication before another worker can take over.
+    const canRequest = () => Date.now() + delay + COIN_GECKO_REQUEST_TIMEOUT_MS < optionalDeadline;
+    const extraIds = new Set<string>();
+    let attempts = 0;
+    for await (const token of this.missingContracts(contracts, canRequest, optionalDeadline)) {
+      if (!canRequest()) break;
+      await pace();
+      try {
+        const market = await this.resolveMarket(token, undefined, optionalDeadline);
+        contracts.set(token.assetKey, market.id);
+        if (!marketsById.has(market.id) && hasDisplayMetadata(market)) marketsById.set(market.id, market);
+        if (!ids.has(market.id)) extraIds.add(market.id);
+      } catch (err) {
+        if (err?.statusCode === 429) {
+          extraIds.clear(); // Keep the mappings but skip optional pricing.
+          break;
+        }
+      }
+      if (++attempts >= MAX_METADATA_CONTRACT_LOOKUPS) break;
+    }
+    for (const batch of this.priceIdBatches(extraIds)) {
+      if (!canRequest()) break;
+      try {
+        await fetchBatch(batch, { optional: true });
+      } catch (err) {
+        logger.warn('Could not price additional CoinGecko contracts', { status: err?.statusCode });
+        if (err?.statusCode === 429) break;
+      }
+    }
+
+    const native = Object.fromEntries(DEFAULT_COIN_ENTRIES.map(([coin, id]) => [`native:${coin}`, markets.get(id)]));
+    const tokens: Record<string, AssetMarket> = {};
+    const tokenMarkets: Record<string, TokenMarket> = {};
+    for (const [key, id] of contracts) {
+      if (!id) continue;
+      tokens[key] = markets.get(id) ?? marketData(id);
+      const market = marketsById.get(id);
+      if (market) tokenMarkets[key] = market;
+    }
+    return { native, tokens, tokenMarkets };
+  }
+
+  private async *prioritizedTokenLists(canRequest: () => boolean, deadline: number) {
+    if (!this.storage?.checkAndUseGlobalCache) return;
+    const readCache = promisify(this.storage.checkAndUseGlobalCache).bind(this.storage);
+    const readTokenList = async (...names: string[]): Promise<TokenListToken[]> => {
+      for (const name of names) {
+        if (!canRequest()) break;
+        // A late cache callback must not delay publication of the completed bulk data.
+        let timer: NodeJS.Timeout;
+        const timeout = new Promise<void>(resolve => {
+          if (Number.isFinite(deadline)) timer = setTimeout(resolve, deadline - Date.now());
+        });
+        const list = await Promise.race([readCache(tokenListCacheKey(name), Defaults.COIN_GECKO_CACHE_DURATION), timeout])
+          .catch(() => logger.warn('Could not read cached CoinGecko tokens for %s', name))
+          .finally(() => clearTimeout(timer));
+        if (Array.isArray(list) && list.length) return list;
+      }
+      return [];
+    };
+
+    // Give all wallet lists first use of the shared budget. Defer only the missing chains.
+    const deferred: [string, BitPayTokenChain][] = [];
+    for (const [platform, chain] of Object.entries(CHAIN_BY_COINGECKO_PLATFORM_ID)) {
+      const list = await readTokenList(platform);
+      if (list.length) yield { platform, list };
+      else if (chain !== platform) deferred.push([platform, chain]);
+    }
+    for (const [platform, chain] of deferred) {
+      const aliases = Object.keys(CHAIN_ALIASES).filter(alias => CHAIN_ALIASES[alias] === chain);
+      const list = await readTokenList(chain, ...aliases);
+      if (list.length) yield { platform, list };
+    }
+  }
+
+  private async *missingContracts(contracts: Map<string, string | null>, canRequest: () => boolean, deadline: number) {
+    for await (const { platform, list } of this.prioritizedTokenLists(canRequest, deadline)) {
+      for (const entry of list) {
+        const token = metadataToken(platform, entry?.address);
+        if (!token || contracts.has(token.assetKey)) continue;
+        // Failed lookups also consume the shared budget, once per contract.
+        contracts.set(token.assetKey, null);
+        yield token;
+      }
+    }
+  }
+
+  private *priceIdBatches(ids: Set<string>) {
+    let batch: string[] = [];
+    let length = 0;
+    for (const id of ids) {
+      // "id=" and the URL-encoded comma separator both occupy three bytes.
+      const size = encodedIdLength(id);
+      if (batch.length === MARKET_PAGE_SIZE || length + size > MAX_ENCODED_IDS_LENGTH) {
+        yield batch;
+        batch = [];
+        length = 0;
+      }
+      batch.push(id);
+      length += size;
+    }
+    if (batch.length) yield batch;
+  }
+
+  private async fetchStablecoinIds(category: string, getNext: (url: string) => Promise<unknown>) {
+    const ids = new Set<string>();
+    for (let page = 1; ; page++) {
+      const url = this.cgUrl('/v3/coins/markets', {
+        vs_currency: 'usd', category, order: 'id_asc', per_page: MARKET_PAGE_SIZE, page, sparkline: false
+      });
+      const rows = await getNext(url);
+      if (!Array.isArray(rows) || (page === 1 && !rows.length)) {
+        throw new Error(`Invalid CoinGecko category: ${category}`);
+      }
+      for (const row of rows) {
+        if (!isProviderId(row?.id) || ids.has(row.id)) {
+          throw new Error(`Invalid or repeated CoinGecko ID in ${category}`);
+        }
+        ids.add(row.id);
+      }
+      if (rows.length < MARKET_PAGE_SIZE) return ids;
+    }
+  }
+
   async coinGeckoGetTokens(req: CoinGeckoRequest): Promise<TokenListToken[]> {
     const chain = (req.params?.['chain'] || 'eth').toString();
 
@@ -571,7 +833,7 @@ export class CoinGeckoService {
       throw badRequest(`Unsupported chain '${chain}'`);
     }
 
-    const cacheKey = `cgTokenList:${platformId}`;
+    const cacheKey = tokenListCacheKey(platformId);
 
     const tokenList = await this.withGlobalCache(cacheKey, Defaults.COIN_GECKO_CACHE_DURATION, async () => {
       const { API_KEY } = this.coinGeckoGetCredentials();
